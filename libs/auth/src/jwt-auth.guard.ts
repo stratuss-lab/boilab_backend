@@ -14,7 +14,14 @@ export class JwtAuthGuard implements CanActivate {
 
     if (mode === 'public') return true;
 
-    const req = context.switchToHttp().getRequest<{ headers: Record<string, string | undefined>; auth?: unknown }>();
+    const req = context
+      .switchToHttp()
+      .getRequest<{
+        headers: Record<string, string | undefined>;
+        auth?: unknown;
+        accessToken?: string;
+      }>();
+
     const header = req.headers.authorization;
 
     if (!header) {
@@ -23,7 +30,13 @@ export class JwtAuthGuard implements CanActivate {
     }
     if (!header.startsWith('Bearer ')) throw new UnauthorizedException('Invalid authorization header.');
 
-    req.auth = await this.verifier.verify(header.slice(7));
+    const accessToken = header.slice(7);
+
+    req.auth =
+      await this.verifier.verify(accessToken);
+
+    req.accessToken = accessToken;
+
     return true;
   }
 }

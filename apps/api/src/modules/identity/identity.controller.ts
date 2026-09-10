@@ -20,6 +20,7 @@ import { IdentityService } from './identity.service';
 type AuthenticatedRequest =
   Request & {
     auth: AuthUser;
+    accessToken: string;
   };
 
 @ApiTags('Identity')
@@ -58,6 +59,7 @@ export class IdentityController {
   ) {
     return this.identityService.getMe(
       request.auth,
+      request.accessToken,
     );
   }
 }

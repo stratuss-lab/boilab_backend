@@ -8,6 +8,7 @@ import type {
 } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
+import { CognitoUserInfoService } from '@app/auth/cognito-user-info.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
 import {
@@ -35,14 +36,19 @@ interface IdentityClaims {
 export class IdentityService {
   constructor(
     private readonly database: DatabaseService,
+    private readonly cognitoUserInfo: CognitoUserInfoService,
   ) {}
 
   async getMe(
     auth: AuthUser,
+    accessToken: string,
   ): Promise<MeResponseDto> {
     try {
       const claims =
-        this.extractIdentityClaims(auth);
+        await this.resolveIdentityClaims(
+          auth,
+          accessToken,
+        );
 
       const user =
         await this.database.withTransaction(
@@ -300,6 +306,46 @@ export class IdentityService {
     );
 
     return user;
+  }
+
+  private async resolveIdentityClaims(
+    auth: AuthUser,
+    accessToken: string,
+  ): Promise<IdentityClaims> {
+    const tokenClaims =
+      this.extractIdentityClaims(auth);
+
+    const userInfo =
+      await this.cognitoUserInfo.getUserInfo(
+        accessToken,
+      );
+
+    if (userInfo.sub !== auth.sub) {
+      throw new ApiException(
+        ErrorCodes.ProfileSyncFailed,
+        'Unable to synchronize user profile.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    if (!userInfo.email) {
+      return tokenClaims;
+    }
+
+    if (
+      tokenClaims.email &&
+      tokenClaims.emailVerified === true &&
+      userInfo.emailVerified !== true
+    ) {
+      return tokenClaims;
+    }
+
+    return {
+      ...tokenClaims,
+      email: userInfo.email,
+      emailVerified:
+        userInfo.emailVerified,
+    };
   }
 
   private extractIdentityClaims(

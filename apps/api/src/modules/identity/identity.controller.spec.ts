@@ -160,6 +160,7 @@ describe('IdentityController HTTP', () => {
 
     expect(getMe).toHaveBeenCalledWith(
       auth,
+      'valid-token',
     );
   });
 

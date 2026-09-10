@@ -5,6 +5,7 @@ import type {
 } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
+import type { CognitoUserInfoService } from '@app/auth/cognito-user-info.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import type { DatabaseService } from '@app/database/database.service';
 import { IdentityService } from './identity.service';
@@ -72,11 +73,23 @@ function activeUser(
   };
 }
 
+function getMeWithToken(
+  service: IdentityService,
+  auth: AuthUser,
+) {
+  return service.getMe(
+    auth,
+    'test-access-token',
+  );
+}
+
 describe('IdentityService', () => {
   let client: PoolClient;
   let query: QueryMock;
   let withTransaction: jest.Mock;
   let database: DatabaseService;
+  let getUserInfo: jest.Mock;
+  let cognitoUserInfo: CognitoUserInfoService;
   let service: IdentityService;
 
   beforeEach(() => {
@@ -101,8 +114,19 @@ describe('IdentityService', () => {
       withTransaction,
     } as unknown as DatabaseService;
 
+    getUserInfo = jest.fn().mockResolvedValue({
+      sub: 'cognito-sub-123',
+      email: null,
+      emailVerified: null,
+    });
+
+    cognitoUserInfo = {
+      getUserInfo,
+    } as unknown as CognitoUserInfoService;
+
     service = new IdentityService(
       database,
+      cognitoUserInfo,
     );
   });
 
@@ -119,7 +143,7 @@ describe('IdentityService', () => {
       .mockResolvedValueOnce(result());
 
     const response =
-      await service.getMe(
+      await getMeWithToken(service,
         authUser(),
       );
 
@@ -152,7 +176,7 @@ describe('IdentityService', () => {
       .mockResolvedValueOnce(result());
 
     const response =
-      await service.getMe(
+      await getMeWithToken(service,
         authUser({
           email: 'Reader@Example.com',
           email_verified: true,
@@ -216,7 +240,7 @@ describe('IdentityService', () => {
       )
       .mockResolvedValueOnce(result());
 
-    await service.getMe(
+    await getMeWithToken(service,
       authUser({
         email: 'reader@example.com',
         email_verified: false,
@@ -258,7 +282,7 @@ describe('IdentityService', () => {
       );
 
     const response =
-      await service.getMe(
+      await getMeWithToken(service,
         authUser({
           email: 'New@Example.com',
           email_verified: true,
@@ -297,7 +321,7 @@ describe('IdentityService', () => {
       .mockResolvedValueOnce(result());
 
     const response =
-      await service.getMe(
+      await getMeWithToken(service,
         authUser({
           email: 'unverified@example.com',
           email_verified: false,
@@ -346,7 +370,7 @@ describe('IdentityService', () => {
       .mockResolvedValueOnce(result());
 
     const response =
-      await service.getMe(
+      await getMeWithToken(service,
         authUser({
           email: 'new@example.com',
         }),
@@ -381,6 +405,166 @@ describe('IdentityService', () => {
 
     expect(userUpdate).toBeUndefined();
   });
+  it('does not replace a verified token email with an unverified user info email', async () => {
+    const existingUser = activeUser({
+      email: 'old@example.com',
+    });
+
+    const updatedUser = activeUser({
+      email: 'Verified.Token@Example.com',
+    });
+
+    getUserInfo.mockResolvedValueOnce({
+      sub: 'cognito-sub-123',
+      email: 'userinfo@example.com',
+      emailVerified: false,
+    });
+
+    query
+      .mockResolvedValueOnce(result())
+      .mockResolvedValueOnce(
+        result([existingUser]),
+      )
+      .mockResolvedValueOnce(result())
+      .mockResolvedValueOnce(
+        result([updatedUser]),
+      );
+
+    const response =
+      await getMeWithToken(
+        service,
+        authUser({
+          email: 'Verified.Token@Example.com',
+          email_verified: true,
+        }),
+      );
+
+    expect(response.email).toBe(
+      'Verified.Token@Example.com',
+    );
+
+    const identityUpdate =
+      query.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes(
+            'UPDATE app_database.user_auth_identities',
+          ),
+      );
+
+    expect(identityUpdate?.[1]).toEqual([
+      'https://cognito.example/pool',
+      'cognito-sub-123',
+      'Verified.Token@Example.com',
+      true,
+    ]);
+
+    const userUpdate =
+      query.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes(
+            'UPDATE app_database.users',
+          ),
+      );
+
+    expect(userUpdate?.[1]).toEqual([
+      existingUser.id,
+      'Verified.Token@Example.com',
+      'verified.token@example.com',
+    ]);
+  });
+  it('synchronizes a verified email resolved from Cognito user info', async () => {
+    const existingUser = activeUser({
+      email: null,
+    });
+
+    const updatedUser = activeUser({
+      email: 'Google.User@Example.com',
+    });
+
+    getUserInfo.mockResolvedValueOnce({
+      sub: 'cognito-sub-123',
+      email: 'Google.User@Example.com',
+      emailVerified: true,
+    });
+
+    query
+      .mockResolvedValueOnce(result())
+      .mockResolvedValueOnce(
+        result([existingUser]),
+      )
+      .mockResolvedValueOnce(result())
+      .mockResolvedValueOnce(
+        result([updatedUser]),
+      );
+
+    const response =
+      await getMeWithToken(
+        service,
+        authUser(),
+      );
+
+    expect(getUserInfo).toHaveBeenCalledWith(
+      'test-access-token',
+    );
+
+    expect(response.email).toBe(
+      'Google.User@Example.com',
+    );
+
+    const identityUpdate =
+      query.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes(
+            'UPDATE app_database.user_auth_identities',
+          ),
+      );
+
+    expect(identityUpdate?.[1]).toEqual([
+      'https://cognito.example/pool',
+      'cognito-sub-123',
+      'Google.User@Example.com',
+      true,
+    ]);
+
+    const userUpdate =
+      query.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes(
+            'UPDATE app_database.users',
+          ),
+      );
+
+    expect(userUpdate?.[1]).toEqual([
+      existingUser.id,
+      'Google.User@Example.com',
+      'google.user@example.com',
+    ]);
+  });
+
+  it('rejects Cognito user info when its subject does not match the verified token', async () => {
+    getUserInfo.mockResolvedValueOnce({
+      sub: 'different-cognito-subject',
+      email: 'reader@example.com',
+      emailVerified: true,
+    });
+
+    await expect(
+      getMeWithToken(
+        service,
+        authUser(),
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCodes.ProfileSyncFailed,
+    });
+
+    expect(getUserInfo).toHaveBeenCalledWith(
+      'test-access-token',
+    );
+
+    expect(
+      withTransaction,
+    ).not.toHaveBeenCalled();
+  });
   it('rejects a non-active account with ACCOUNT_DISABLED', async () => {
     const disabledUser = activeUser({
       status: 'DISABLED',
@@ -393,7 +577,7 @@ describe('IdentityService', () => {
       );
 
     await expect(
-      service.getMe(
+      getMeWithToken(service,
         authUser(),
       ),
     ).rejects.toMatchObject({
@@ -409,7 +593,7 @@ describe('IdentityService', () => {
     );
 
     await expect(
-      service.getMe(
+      getMeWithToken(service,
         authUser(),
       ),
     ).rejects.toMatchObject({
@@ -425,7 +609,7 @@ describe('IdentityService', () => {
     let caught: unknown;
 
     try {
-      await service.getMe(auth);
+      await getMeWithToken(service, auth);
     } catch (error) {
       caught = error;
     }
