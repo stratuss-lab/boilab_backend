@@ -156,6 +156,11 @@ export const envSchema = z.object({
     .optional()
     .default(''),
 
+  COGNITO_USER_POOL_DOMAIN: z
+    .string()
+    .optional()
+    .default(''),
+
   FCM_PROJECT_ID: z
     .string()
     .optional()

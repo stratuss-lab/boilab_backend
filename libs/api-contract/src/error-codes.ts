@@ -2,6 +2,8 @@ export const ErrorCodes = {
   BadRequest: 'BAD_REQUEST',
   InvalidToken: 'INVALID_TOKEN',
   LoginRequired: 'LOGIN_REQUIRED',
+  AccountDisabled: 'ACCOUNT_DISABLED',
+  ProfileSyncFailed: 'PROFILE_SYNC_FAILED',
   Forbidden: 'FORBIDDEN',
   InsufficientRole: 'INSUFFICIENT_ROLE',
   NotFound: 'NOT_FOUND',
