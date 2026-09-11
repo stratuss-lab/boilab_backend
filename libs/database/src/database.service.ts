@@ -6,6 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { readFileSync } from 'node:fs';
 import {
   Pool,
+  type PoolClient,
   type PoolConfig,
   type QueryResult,
   type QueryResultRow,
@@ -91,6 +92,33 @@ export class DatabaseService
       text,
       values,
     );
+  }
+
+  async withTransaction<T>(
+    operation: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    const client = await this.pool.connect();
+    let destroyClient = false;
+
+    try {
+      await client.query('BEGIN');
+
+      const result = await operation(client);
+
+      await client.query('COMMIT');
+
+      return result;
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroyClient = true;
+      }
+
+      throw error;
+    } finally {
+      client.release(destroyClient);
+    }
   }
 
   async onModuleDestroy(): Promise<void> {

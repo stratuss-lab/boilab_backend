@@ -22,6 +22,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       ? exception.getStatus()
       : HttpStatus.INTERNAL_SERVER_ERROR;
 
+    response.setHeader(
+      'Cache-Control',
+      'no-store',
+    );
+
     const raw = exception instanceof HttpException ? exception.getResponse() : null;
     const explicitCode = exception instanceof ApiException ? exception.code : undefined;
     const explicitDetails = exception instanceof ApiException ? exception.details : undefined;
