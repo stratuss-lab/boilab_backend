@@ -6,7 +6,13 @@
   "sourceRoot": "apps/api/src",
   "compilerOptions": {
     "webpack": false,
-    "deleteOutDir": true
+    "deleteOutDir": true,
+    "plugins": [
+      {
+        "name": "@nestjs/swagger",
+        "options": { "introspectComments": true }
+      }
+    ]
   },
   "projects": {
     "api": {
