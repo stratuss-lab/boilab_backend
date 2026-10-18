@@ -10,6 +10,12 @@ updates:
         update-types:
           - minor
           - patch
+    # Take majors deliberately, not reactively (NestJS/Prisma/AWS SDK majors
+    # need review). Security updates and grouped minor/patch still flow.
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
