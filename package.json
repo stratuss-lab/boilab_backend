@@ -28,12 +28,12 @@
     "db:deploy": "prisma migrate deploy --schema=prisma/schema.prisma"
   },
   "dependencies": {
-    "@aws-sdk/client-eventbridge": "^3.0.0",
-    "@aws-sdk/client-s3": "^3.0.0",
-    "@aws-sdk/client-scheduler": "^3.0.0",
-    "@aws-sdk/client-sqs": "^3.0.0",
-    "@aws-sdk/cloudfront-signer": "^3.0.0",
-    "@aws-sdk/s3-request-presigner": "^3.0.0",
+    "@aws-sdk/client-eventbridge": "^3.1152.0",
+    "@aws-sdk/client-s3": "^3.1152.0",
+    "@aws-sdk/client-scheduler": "^3.1152.0",
+    "@aws-sdk/client-sqs": "^3.1152.0",
+    "@aws-sdk/cloudfront-signer": "^3.1149.0",
+    "@aws-sdk/s3-request-presigner": "^3.1152.0",
     "@nestjs/common": "^11.0.0",
     "@nestjs/config": "^4.0.0",
     "@nestjs/core": "^11.0.0",
@@ -43,16 +43,16 @@
     "@prisma/client": "^7.10.0",
     "aws-jwt-verify": "^5.0.0",
     "class-transformer": "^0.5.1",
-    "class-validator": "^0.14.0",
-    "express": "^5.0.0",
+    "class-validator": "^0.15.1",
+    "express": "^5.3.0",
     "firebase-admin": "^13.0.0",
     "helmet": "^8.0.0",
     "ioredis": "^5.0.0",
-    "pg": "^8.13.0",
+    "pg": "^8.23.1",
     "pino": "^9.0.0",
     "reflect-metadata": "^0.2.0",
     "rxjs": "^7.8.0",
-    "zod": "^4.0.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
@@ -62,17 +62,17 @@
     "@types/jest": "^30.0.0",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.11.0",
-    "@types/supertest": "^6.0.0",
+    "@types/supertest": "^7.2.1",
     "dotenv": "^17.4.2",
     "eslint": "^9.0.0",
     "eslint-config-prettier": "^10.0.0",
-    "jest": "^30.0.0",
-    "prettier": "^3.0.0",
+    "jest": "^30.5.2",
+    "prettier": "^3.9.10",
     "prisma": "^7.10.0",
-    "supertest": "^7.0.0",
-    "ts-jest": "^29.0.0",
+    "supertest": "^7.3.1",
+    "ts-jest": "^29.4.15",
     "ts-node": "^10.9.0",
     "typescript": "^5.8.0",
-    "typescript-eslint": "^8.0.0"
+    "typescript-eslint": "^8.71.2"
   }
 }
