@@ -29,6 +29,12 @@ export class BookSummaryDto {
   @ApiProperty()
   title!: string;
 
+  @ApiProperty({ nullable: true, type: String })
+  subtitle!: string | null;
+
+  @ApiProperty({ type: [BookRefDto] })
+  authors!: BookRefDto[];
+
   @ApiProperty({ example: 'DRAFT' })
   status!: string;
 
@@ -58,9 +64,6 @@ export class BookDetailDto extends BookSummaryDto {
   @ApiProperty({ nullable: true, type: String })
   originalTitle!: string | null;
 
-  @ApiProperty({ nullable: true, type: String })
-  subtitle!: string | null;
-
   @ApiProperty()
   description!: string;
 
@@ -69,9 +72,6 @@ export class BookDetailDto extends BookSummaryDto {
 
   @ApiProperty({ nullable: true, type: String })
   currentVersionId!: string | null;
-
-  @ApiProperty({ type: [BookRefDto] })
-  authors!: BookRefDto[];
 
   @ApiProperty({ type: [BookRefDto] })
   translators!: BookRefDto[];

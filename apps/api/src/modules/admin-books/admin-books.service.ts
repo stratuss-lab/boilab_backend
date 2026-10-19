@@ -13,6 +13,7 @@ import type { ListBooksQueryDto } from './dto/list-books-query.dto';
 import type {
   BookDetailDto,
   BookListResponseDto,
+  BookRefDto,
   BookSummaryDto,
   CreateBookResponseDto,
 } from './dto/book-response.dto';
@@ -52,6 +53,8 @@ interface SummaryRow extends QueryResultRow {
   id: string;
   slug: string;
   title: string;
+  subtitle: string | null;
+  authors: unknown;
   status: string;
   source_language_id: string;
   reading_language_id: string;
@@ -226,9 +229,11 @@ export class AdminBooksService {
     const rows = await this.database.query<SummaryRow>(
       `
         SELECT
-          b.id, b.slug, b.title, b.status, b.source_language_id,
+          b.id, b.slug, b.title, b.subtitle, b.status, b.source_language_id,
           b.reading_language_id, b.publisher_id, b.revision,
-          b.published_at, b.created_at, b.updated_at
+          b.published_at, b.created_at, b.updated_at,
+          (SELECT coalesce(json_agg(json_build_object('id', a.id, 'name', a.name) ORDER BY ba.display_order), '[]'::json)
+             FROM app_database.book_authors ba JOIN app_database.authors a ON a.id = ba.author_id WHERE ba.book_id = b.id) AS authors
         FROM app_database.books b
         ${where}
         ORDER BY ${orderBy}
@@ -493,6 +498,8 @@ export class AdminBooksService {
       id: row.id,
       slug: row.slug,
       title: row.title,
+      subtitle: row.subtitle,
+      authors: (row.authors as BookRefDto[]) ?? [],
       status: row.status,
       sourceLanguageId: row.source_language_id,
       readingLanguageId: row.reading_language_id,
