@@ -132,7 +132,11 @@ export class AssetValidationService {
 
     const epubcheck = await this.epubcheck.run(filePath);
 
-    if (!epubcheck.valid) {
+    // Policy: block only on EPUBCheck *fatals* (and malware, above). Non-fatal
+    // EPUBCheck problems — ordinary errors and warnings — are advisory: the
+    // upload is still CLEAN and the version is published in a WARN state so the
+    // issues surface in the UI without rejecting the book.
+    if (epubcheck.fatalCount > 0) {
       return {
         uploadId: upload.id,
         jobId,
@@ -145,12 +149,15 @@ export class AssetValidationService {
       };
     }
 
+    const hasAdvisories =
+      epubcheck.errorCount > 0 || epubcheck.warningCount > 0;
+
     return {
       uploadId: upload.id,
       jobId,
       bookVersionId,
       uploadStatus: 'CLEAN',
-      versionState: epubcheck.warningCount > 0 ? 'WARN' : 'PASS',
+      versionState: hasAdvisories ? 'WARN' : 'PASS',
       clamav,
       epubcheck,
     };
@@ -435,10 +442,12 @@ export class AssetValidationService {
   }
 
   private epubStatus(report: EpubCheckReport): ValidationResultStatus {
-    if (!report.valid) {
+    // Mirror the fatals-only gating policy: only a fatal error fails the
+    // validator result; non-fatal errors/warnings are advisory (WARN).
+    if (report.fatalCount > 0) {
       return 'FAIL';
     }
-    return report.warningCount > 0 ? 'WARN' : 'PASS';
+    return report.errorCount > 0 || report.warningCount > 0 ? 'WARN' : 'PASS';
   }
 
   private epubSeverity(report: EpubCheckReport): ValidationSeverity {

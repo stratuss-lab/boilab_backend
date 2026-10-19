@@ -208,15 +208,29 @@ describe('AssetValidationService', () => {
     ).toBe(true);
   });
 
-  it('rejects an EPUB with EPUBCheck errors', async () => {
+  it('treats non-fatal EPUBCheck errors as advisory (clean + WARN)', async () => {
     const { service, clientCalls } = makeHarness({
       epubcheckResult: cleanReport({ valid: false, errorCount: 3 }),
     });
 
     const outcome = await service.validateUpload('u1');
 
+    expect(outcome.uploadStatus).toBe('CLEAN');
+    expect(outcome.versionState).toBe('WARN');
+    expect(outcome.reason).toBeUndefined();
+    expect(uploadStatusWrites(clientCalls)).toContain('CLEAN');
+  });
+
+  it('rejects an EPUB with EPUBCheck fatals', async () => {
+    const { service, clientCalls } = makeHarness({
+      epubcheckResult: cleanReport({ valid: false, fatalCount: 1 }),
+    });
+
+    const outcome = await service.validateUpload('u1');
+
     expect(outcome.uploadStatus).toBe('REJECTED');
     expect(outcome.reason).toBe('EPUBCHECK_ERRORS');
+    expect(outcome.versionState).toBe('FAIL');
     expect(uploadStatusWrites(clientCalls)).toContain('REJECTED');
   });
 
