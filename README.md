@@ -2,20 +2,22 @@
 
 Production-oriented **modular monolith + isolated worker** bootstrap aligned with **API Specification v1.2**.
 
-## Implementation status (updated 2026-10-18)
+## Implementation status (updated 2026-10-19)
 
 API-first build against spec v1.2 (269 operations; MVP scope first). **The admin MVP backend is complete** (PRs #1–#21), and the **reader-side MVP backend is now complete** (PRs #23+). The full MVP surface (99/99 MVP operations) is verified against the spec. Every endpoint ships with unit + e2e tests.
 
-**Frontend:** the **admin PWA** (separate repo, `boilab-admin-pwa`) is **feature-complete (M1–M6)** against this API — auth/dashboard, catalog (languages/books/taxonomy/people with create/edit), the publishing pipeline (upload → versions → validation → publish/unpublish/archive → covers → preview-settings), home merchandising, feedback/users/audit moderation, and PWA installability — all covered by a Playwright e2e suite and verified live against this backend. Remaining is infra: PWA hosting and **object-storage provisioning** (`S3_PRIVATE_BUCKET` + credentials) so EPUB/cover uploads work. The Android reader is still to come.
+**Frontend:** the **admin PWA** (separate repo, `boilab-admin-pwa`) is **feature-complete (M1–M6)** against this API — auth/dashboard, catalog (languages/books/taxonomy/people with create/edit), the publishing pipeline (upload → versions → validation → publish/unpublish/archive → covers → preview-settings), home merchandising, feedback/users/audit moderation, and PWA installability — all covered by a Playwright e2e suite and verified live against this backend. The Android reader is still to come.
 
-**Test coverage:** 271 unit tests + a per-module e2e suite (including a cross-module golden-path integration), lint + build green in CI. e2e runs against a real local PostgreSQL.
+**Content pipeline — verified live end-to-end (2026-10-19):** object storage is provisioned (`S3_PRIVATE_BUCKET`), and a book was taken from upload (3-step presigned PUT with SHA-256 checksum) → validation (ClamAV CLEAN + EPUBCheck) → EPUB asset attach → publish → preview link serving the real EPUB from S3. The validation queue consumer and the relaxed validation policy (below) are both exercised by this flow. Remaining is infra: PWA hosting and production object-storage/CDN provisioning.
+
+**Test coverage:** 250+ unit tests across 45 spec files + 23 e2e spec files (including a cross-module golden-path integration), lint + build green in CI. e2e runs against a real local PostgreSQL.
 
 ### ✅ Done — foundation
 
 - **Database**: 83-table production schema, raw-SQL migrations, partitioning, partial-unique / NULLS-NOT-DISTINCT indexes, FTS + pg_trgm, 143 CHECK constraints, and the transactional "≥1 ACTIVE SUPER_ADMIN" invariant.
 - **Storage**: S3 presigned uploads (quarantine prefix) + protected delivery via CloudFront signed URLs (S3 presigned-GET fallback).
 - **Governance**: append-only audit log + transactional outbox for domain events.
-- **Worker**: ClamAV + EPUBCheck asset-validation pipeline (fail-closed); idempotent first-super-admin bootstrap command.
+- **Worker**: ClamAV + EPUBCheck asset-validation pipeline (fail-closed) with a **`process-jobs` queue consumer** that drains `ASSET_VALIDATION` jobs from `processing_jobs` so the admin "Validate" button runs end-to-end (`--once` for CI/cron, or a polling loop); idempotent first-super-admin bootstrap command. **Validation policy:** a version is rejected only on malware (ClamAV) or an EPUBCheck **FATAL**; non-fatal EPUBCheck errors/warnings are advisory (upload stays `CLEAN`, version lands `WARN`) so real-world EPUBs with minor issues still publish.
 - **Cross-cutting**: global guard chain (JWT → Roles → Permissions → RateLimit → Idempotency → IfMatch), `{data, meta}` response envelope, stable error codes, Idempotency-Key + ETag/If-Match, cache-policy interceptor, and auto-generated **OpenAPI/Swagger at `/docs`**.
 
 ### ✅ Done — endpoints
@@ -45,7 +47,7 @@ API-first build against spec v1.2 (269 operations; MVP scope first). **The admin
 
 - **Reader-side P1 / Later**: `/search/suggestions` + search-history, collections reads, `books/:id/related` + `/toc`, notes, reading-history, device registration + push inbox, legal consents, data-export, `/me/sessions` + `logout-all`.
 - **Admin P1 / Later** (modules stubbed, deferred): staff, collections, series, publishers, jobs, config, legal, notifications, analytics.
-- **Frontends**: admin PWA (installable Next.js, cross-platform) — **feature-complete** (`boilab-admin-pwa`), pending hosting + object-storage provisioning; Android reader — not yet started. Both build against this platform-independent API.
+- **Frontends**: admin PWA (installable Next.js, cross-platform) — **feature-complete** (`boilab-admin-pwa`), pending hosting + production object-storage/CDN provisioning (dev storage is already wired and the content pipeline verified live); Android reader — not yet started. Both build against this platform-independent API.
 
 ## What this revision fixes
 
