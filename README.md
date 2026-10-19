@@ -6,7 +6,7 @@ Production-oriented **modular monolith + isolated worker** bootstrap aligned wit
 
 API-first build against spec v1.2 (269 operations; MVP scope first). **The admin MVP backend is complete** (PRs #1–#21), and the **reader-side MVP backend is now complete** (PRs #23+). The full MVP surface (99/99 MVP operations) is verified against the spec. Every endpoint ships with unit + e2e tests.
 
-**Frontend:** the **admin PWA** (separate repo, `boilab-admin-pwa`) is now in active development against this API — auth shell + dashboard (M1) and catalog management for languages, books, taxonomy and people (M2.1–M2.3) are complete. The Android reader is still to come.
+**Frontend:** the **admin PWA** (separate repo, `boilab-admin-pwa`) is **feature-complete (M1–M6)** against this API — auth/dashboard, catalog (languages/books/taxonomy/people with create/edit), the publishing pipeline (upload → versions → validation → publish/unpublish/archive → covers → preview-settings), home merchandising, feedback/users/audit moderation, and PWA installability — all covered by a Playwright e2e suite and verified live against this backend. Remaining is infra: PWA hosting and **object-storage provisioning** (`S3_PRIVATE_BUCKET` + credentials) so EPUB/cover uploads work. The Android reader is still to come.
 
 **Test coverage:** 271 unit tests + a per-module e2e suite (including a cross-module golden-path integration), lint + build green in CI. e2e runs against a real local PostgreSQL.
 
@@ -45,7 +45,7 @@ API-first build against spec v1.2 (269 operations; MVP scope first). **The admin
 
 - **Reader-side P1 / Later**: `/search/suggestions` + search-history, collections reads, `books/:id/related` + `/toc`, notes, reading-history, device registration + push inbox, legal consents, data-export, `/me/sessions` + `logout-all`.
 - **Admin P1 / Later** (modules stubbed, deferred): staff, collections, series, publishers, jobs, config, legal, notifications, analytics.
-- **Frontends**: admin PWA (installable Next.js, cross-platform) — **in progress** (`boilab-admin-pwa`); Android reader — not yet started. Both build against this platform-independent API.
+- **Frontends**: admin PWA (installable Next.js, cross-platform) — **feature-complete** (`boilab-admin-pwa`), pending hosting + object-storage provisioning; Android reader — not yet started. Both build against this platform-independent API.
 
 ## What this revision fixes
 
