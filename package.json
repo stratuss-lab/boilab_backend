@@ -7,11 +7,11 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "node init && nest start api",
-    "start:dev": "node init && nest start api --watch",
-    "start:worker": "node init && nest start worker",
-    "start:worker:dev": "node init && nest start worker --watch",
-    "build": "node init && nest build api && nest build worker",
+    "start": "nest start api",
+    "start:dev": "nest start api --watch",
+    "start:worker": "nest start worker",
+    "start:worker:dev": "nest start worker --watch",
+    "build": "nest build api && nest build worker",
     "typecheck": "tsc -p apps/api/tsconfig.app.json --noEmit && tsc -p apps/worker/tsconfig.app.json --noEmit",
     "lint": "eslint apps libs test --max-warnings=0",
     "lint:fix": "eslint apps libs test --fix",
