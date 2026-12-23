@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { AdminHomeService } from './admin-home.service';
 
 type QueryResultLike = { rows: unknown[]; rowCount: number };
@@ -41,6 +42,7 @@ const DETAIL = {
 interface Options {
   current?: { revision: number } | null;
   sectionExists?: boolean;
+  completionFails?: boolean;
   insertError?: { code: string };
 }
 
@@ -59,6 +61,15 @@ function makeHarness(options: Options = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: options.completionFails ? 0 : 1 });
+      }
+      if (sql.includes('FROM app_database.home_sections s')) {
+        return Promise.resolve({ rows: [DETAIL], rowCount: 1 });
+      }
       if (/INSERT INTO app_database\.home_sections/.test(sql)) {
         if (options.insertError) {
           return Promise.reject(
@@ -121,7 +132,9 @@ function makeHarness(options: Options = {}) {
     withTransaction,
   } as unknown as DatabaseService;
 
-  const service = new AdminHomeService(database, audit, staffContext);
+  const service = new AdminHomeService(
+    database, audit, staffContext, new IdempotencyService(),
+  );
   return { service, auditRecord, bookInserts };
 }
 
@@ -131,7 +144,7 @@ describe('AdminHomeService', () => {
     const result = await service.create(
       AUTH,
       { key: 'featured', title: 'Featured', type: 'FEATURED' },
-      'req',
+      'create-key', 'req',
     );
     expect(result.id).toBe('h1');
     expect(auditRecord).toHaveBeenCalledTimes(1);
@@ -140,7 +153,7 @@ describe('AdminHomeService', () => {
   it('rejects COLLECTION type without collectionId (422)', async () => {
     const { service } = makeHarness();
     await expect(
-      service.create(AUTH, { key: 'c', title: 'C', type: 'COLLECTION' }, 'req'),
+      service.create(AUTH, { key: 'c', title: 'C', type: 'COLLECTION' }, 'create-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
 
@@ -155,7 +168,7 @@ describe('AdminHomeService', () => {
           type: 'FEATURED',
           collectionId: '11111111-1111-4111-8111-111111111111',
         },
-        'req',
+        'create-key', 'req',
       ),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
@@ -163,8 +176,15 @@ describe('AdminHomeService', () => {
   it('maps a duplicate key to 409', async () => {
     const { service } = makeHarness({ insertError: { code: '23505' } });
     await expect(
-      service.create(AUTH, { key: 'dup', title: 'D', type: 'CUSTOM' }, 'req'),
+      service.create(AUTH, { key: 'dup', title: 'D', type: 'CUSTOM' }, 'create-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
+  });
+
+  it('rejects the transaction if the section acknowledgement cannot be saved', async () => {
+    const { service } = makeHarness({ completionFails: true });
+    await expect(
+      service.create(AUTH, { key: 'featured', title: 'Featured', type: 'FEATURED' }, 'create-key'),
+    ).rejects.toThrow('Failed to complete idempotency record');
   });
 
   it('rejects a stale If-Match on update (412)', async () => {

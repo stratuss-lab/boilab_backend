@@ -13,7 +13,9 @@ import {
   Res,
 } from '@nestjs/common';
 import {
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiHeader,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
@@ -57,13 +59,19 @@ export class AdminHomeController {
   @Idempotent()
   @Post()
   @ApiOperation({ summary: 'Create a home section' })
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or duplicate section key' })
   @ApiCreatedResponse({ type: HomeSectionDetailDto })
   create(
     @CurrentUser() auth: AuthUser,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CreateHomeSectionDto,
     @Req() request: RequestWithId,
   ) {
-    return this.service.create(auth, dto, request.requestId);
+    return this.service.create(auth, dto, key, request.requestId);
   }
 
   @Get(':sectionId')

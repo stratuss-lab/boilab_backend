@@ -29,7 +29,7 @@ const EPUB_DTO: CreateUploadDto = {
   sizeBytes: 1_000_000,
 };
 
-function makeHarness(options: { lockStatus?: string | null } = {}) {
+function makeHarness(options: { lockStatus?: string | null; completionFails?: boolean } = {}) {
   const auditRecord = jest
     .fn<Promise<void>, unknown[]>()
     .mockResolvedValue(undefined);
@@ -60,7 +60,7 @@ function makeHarness(options: { lockStatus?: string | null } = {}) {
         return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
       }
       if (sql.includes('UPDATE app_database.idempotency_records')) {
-        return Promise.resolve({ rows: [], rowCount: 1 });
+        return Promise.resolve({ rows: [], rowCount: options.completionFails ? 0 : 1 });
       }
       clientCalls.push({ sql, values });
       if (/SELECT\s+status\s+FROM app_database\.uploads/.test(sql)) {
@@ -119,7 +119,7 @@ describe('AdminUploadsService', () => {
       const { service, createUploadUrl, clientCalls, auditRecord } =
         makeHarness();
 
-      const result = await service.createUpload(AUTH, EPUB_DTO, 'req-1');
+      const result = await service.createUpload(AUTH, EPUB_DTO, 'create-key', 'req-1');
 
       expect(result).toEqual({
         uploadId: 'up1',
@@ -149,7 +149,7 @@ describe('AdminUploadsService', () => {
         service.createUpload(
           AUTH,
           { ...EPUB_DTO, contentType: 'image/png' },
-          'req-1',
+          'create-key', 'req-1',
         ),
       ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
       expect(createUploadUrl).not.toHaveBeenCalled();
@@ -162,9 +162,24 @@ describe('AdminUploadsService', () => {
         service.createUpload(
           AUTH,
           { ...EPUB_DTO, sizeBytes: 999_999_999 },
-          'req-1',
+          'create-key', 'req-1',
         ),
       ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
+    });
+
+    it('does not insert or audit an upload when signing fails', async () => {
+      const { service, createUploadUrl, clientCalls, auditRecord } = makeHarness();
+      createUploadUrl.mockRejectedValueOnce(new Error('signing unavailable'));
+      await expect(service.createUpload(AUTH, EPUB_DTO, 'create-key'))
+        .rejects.toThrow('signing unavailable');
+      expect(clientCalls).toEqual([]);
+      expect(auditRecord).not.toHaveBeenCalled();
+    });
+
+    it('does not return a URL if the upload acknowledgement cannot be saved', async () => {
+      const { service } = makeHarness({ completionFails: true });
+      await expect(service.createUpload(AUTH, EPUB_DTO, 'create-key'))
+        .rejects.toThrow('Failed to complete idempotency record');
     });
   });
 

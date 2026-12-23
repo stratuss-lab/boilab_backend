@@ -2,16 +2,16 @@
   "name": "ebook-platform-backend",
   "version": "0.1.1",
   "private": true,
-  "description": "NestJS backend bootstrap aligned with Ebook Platform API Specification v1.2 — access/security patch",
+  "description": "NestJS backend bootstrap aligned with Ebook Platform API Specification v1.2 \u2014 access/security patch",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "start": "nest start api",
-    "start:dev": "nest start api --watch",
-    "start:worker": "nest start worker",
-    "start:worker:dev": "nest start worker --watch",
-    "build": "nest build api && nest build worker",
+    "start": "node init && nest start api",
+    "start:dev": "node init && nest start api --watch",
+    "start:worker": "node init && nest start worker",
+    "start:worker:dev": "node init && nest start worker --watch",
+    "build": "node init && nest build api && nest build worker",
     "typecheck": "tsc -p apps/api/tsconfig.app.json --noEmit && tsc -p apps/worker/tsconfig.app.json --noEmit",
     "lint": "eslint apps libs test --max-warnings=0",
     "lint:fix": "eslint apps libs test --fix",

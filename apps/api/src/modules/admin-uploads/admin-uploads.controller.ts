@@ -47,13 +47,19 @@ export class AdminUploadsController {
   @ApiOperation({
     summary: 'Create a presigned upload to the quarantine prefix',
   })
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or upload no longer writable' })
   @ApiCreatedResponse({ type: CreateUploadResponseDto })
   create(
     @CurrentUser() auth: AuthUser,
     @Req() request: RequestWithId,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CreateUploadDto,
   ) {
-    return this.service.createUpload(auth, dto, request.requestId);
+    return this.service.createUpload(auth, dto, key, request.requestId);
   }
 
   @Get(':uploadId')
