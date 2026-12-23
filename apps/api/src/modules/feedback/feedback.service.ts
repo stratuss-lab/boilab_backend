@@ -5,6 +5,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import { UserContextService } from '@app/auth/user-context.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type {
   CreateFeedbackDto,
   FeedbackCategoriesResponseDto,
@@ -36,6 +37,7 @@ export class FeedbackService {
   constructor(
     private readonly database: DatabaseService,
     private readonly userContext: UserContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async listCategories(): Promise<FeedbackCategoriesResponseDto> {
@@ -62,10 +64,17 @@ export class FeedbackService {
     };
   }
 
-  async create(auth: AuthUser, dto: CreateFeedbackDto): Promise<FeedbackDto> {
+  async create(auth: AuthUser, dto: CreateFeedbackDto, key: string): Promise<FeedbackDto> {
     const { userId } = await this.userContext.resolve(auth);
 
-    const id = await this.database.withTransaction(async (client) => {
+    return this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimCreate(client, {
+        actorType: 'USER', actorId: userId, route: '/api/v1/feedback', key, payload: dto,
+      });
+      if (claim.kind === 'replay') {
+        return this.loadSubmission(client, userId, claim.resourceId);
+      }
+
       await this.assertPublished(client, dto.bookId);
       const versionId = await this.resolveVersionId(
         client,
@@ -104,11 +113,22 @@ export class FeedbackService {
         [feedbackId, userId],
       );
 
-      return feedbackId;
+      const response = await this.loadSubmission(client, userId, feedbackId);
+      await this.idempotency.completeCreate(client, claim.recordId, feedbackId);
+      return response;
     });
+  }
 
-    const row = await this.findOwnedRow(userId, id);
-    return this.toDto(row!);
+  private async loadSubmission(
+    client: PoolClient,
+    userId: string,
+    feedbackId: string,
+  ): Promise<FeedbackDto> {
+    const row = await this.findOwnedRow(userId, feedbackId, client);
+    if (!row) {
+      throw new ApiException(ErrorCodes.NotFound, 'Feedback not found.', HttpStatus.NOT_FOUND);
+    }
+    return this.toDto(row);
   }
 
   async listMine(
@@ -213,11 +233,13 @@ export class FeedbackService {
   private async findOwnedRow(
     userId: string,
     feedbackId: string,
+    client?: PoolClient,
   ): Promise<FeedbackRow | null> {
-    const result = await this.database.query<FeedbackRow>(
-      `${this.selectSql} WHERE f.id = $1 AND f.user_id = $2`,
-      [feedbackId, userId],
-    );
+    const sql = `${this.selectSql} WHERE f.id = $1 AND f.user_id = $2`;
+    const params = [feedbackId, userId];
+    const result = client
+      ? await client.query<FeedbackRow>(sql, params)
+      : await this.database.query<FeedbackRow>(sql, params);
     return result.rows[0] ?? null;
   }
 

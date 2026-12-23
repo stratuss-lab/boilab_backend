@@ -2,6 +2,7 @@ import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import type { UserContextService } from '@app/auth/user-context.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { FeedbackService } from './feedback.service';
 
 type QueryResultLike = { rows: unknown[]; rowCount: number };
@@ -44,6 +45,12 @@ function makeHarness(options: Options = {}) {
   const calls: string[] = [];
   const query = (sql: string): Promise<QueryResultLike> => {
     calls.push(sql);
+    if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+      return Promise.resolve({ rows: [{ id: 'claim-1' }], rowCount: 1 });
+    }
+    if (sql.includes('UPDATE app_database.idempotency_records')) {
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    }
     if (/FROM app_database\.feedback_categories\s+WHERE is_active/.test(sql)) {
       return Promise.resolve({
         rows: [{ code: 'TYPO', label: 'Typo', description: null, display_order: 1 }],
@@ -106,7 +113,7 @@ function makeHarness(options: Options = {}) {
     resolve: jest.fn().mockResolvedValue({ userId: 'u1' }),
   } as unknown as UserContextService;
 
-  return { service: new FeedbackService(database, userContext), calls };
+  return { service: new FeedbackService(database, userContext, new IdempotencyService()), calls };
 }
 
 const BODY = {
@@ -129,8 +136,10 @@ describe('FeedbackService', () => {
 
   it('creates feedback and appends status history', async () => {
     const { service, calls } = makeHarness();
-    const fb = await service.create(AUTH, BODY);
+    const fb = await service.create(AUTH, BODY, 'test-key-1');
     expect(fb).toMatchObject({ id: 'f1', status: 'SUBMITTED', issueType: 'TYPO' });
+    expect(calls[0]).toContain('INSERT INTO app_database.idempotency_records');
+    expect(calls.at(-1)).toContain('UPDATE app_database.idempotency_records');
     const sql = calls.join('\n');
     expect(sql).toMatch(/INSERT INTO app_database\.feedback\b/);
     expect(sql).toMatch(/INSERT INTO app_database\.feedback_status_history/);
@@ -138,21 +147,21 @@ describe('FeedbackService', () => {
 
   it('404s create for an unpublished book', async () => {
     const { service } = makeHarness({ published: false });
-    await expect(service.create(AUTH, BODY)).rejects.toMatchObject({
+    await expect(service.create(AUTH, BODY, 'test-key-1')).rejects.toMatchObject({
       code: ErrorCodes.NotFound,
     });
   });
 
   it('422s create for an unknown version', async () => {
     const { service } = makeHarness({ versionExists: false });
-    await expect(service.create(AUTH, BODY)).rejects.toMatchObject({
+    await expect(service.create(AUTH, BODY, 'test-key-1')).rejects.toMatchObject({
       code: ErrorCodes.ValidationFailed,
     });
   });
 
   it('422s create for an unknown category', async () => {
     const { service } = makeHarness({ categoryExists: false });
-    await expect(service.create(AUTH, BODY)).rejects.toMatchObject({
+    await expect(service.create(AUTH, BODY, 'test-key-1')).rejects.toMatchObject({
       code: ErrorCodes.ValidationFailed,
     });
   });
