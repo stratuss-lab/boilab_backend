@@ -6,6 +6,7 @@ import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { ListUsersQueryDto } from './dto/list-users-query.dto';
 import type { SuspendUserDto } from './dto/suspend-user.dto';
 import type {
@@ -36,12 +37,17 @@ interface DetailRow extends SummaryRow {
   identities: unknown;
 }
 
+type StatusChange =
+  | { action: 'suspend'; dto: SuspendUserDto }
+  | { action: 'unsuspend' };
+
 @Injectable()
 export class AdminUsersService {
   constructor(
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async listUsers(query: ListUsersQueryDto): Promise<UserListResponseDto> {
@@ -97,9 +103,12 @@ export class AdminUsersService {
     };
   }
 
-  async getUser(userId: string): Promise<UserDetailDto> {
-    const result = await this.database.query<DetailRow>(
-      `
+  getUser(userId: string): Promise<UserDetailDto> {
+    return this.readUser(userId);
+  }
+
+  private async readUser(userId: string, client?: PoolClient): Promise<UserDetailDto> {
+    const sql = `
         SELECT u.id, u.email, u.display_name, u.status, u.email_verified,
                u.last_seen_at, u.created_at, u.status_reason, u.suspended_until,
                u.admin_note, u.onboarding_completed_at, u.preferences_configured_at,
@@ -112,9 +121,10 @@ export class AdminUsersService {
                 FROM app_database.user_auth_identities i WHERE i.user_id = u.id) AS identities
         FROM app_database.users u
         WHERE u.id = $1 AND u.deleted_at IS NULL
-      `,
-      [userId],
-    );
+      `;
+    const result = client
+      ? await client.query<DetailRow>(sql, [userId])
+      : await this.database.query<DetailRow>(sql, [userId]);
 
     const row = result.rows[0];
     if (!row) {
@@ -123,17 +133,87 @@ export class AdminUsersService {
     return this.toDetail(row);
   }
 
-  async suspend(
+  suspend(
     auth: AuthUser,
     userId: string,
     dto: SuspendUserDto,
+    key: string,
+    requestId?: string,
+  ): Promise<UserDetailDto> {
+    return this.changeStatus(auth, userId, key, { action: 'suspend', dto }, requestId);
+  }
+
+  unsuspend(
+    auth: AuthUser,
+    userId: string,
+    key: string,
+    requestId?: string,
+  ): Promise<UserDetailDto> {
+    return this.changeStatus(auth, userId, key, { action: 'unsuspend' }, requestId);
+  }
+
+  private async changeStatus(
+    auth: AuthUser,
+    id: string,
+    key: string,
+    change: StatusChange,
     requestId?: string,
   ): Promise<UserDetailDto> {
     const staff = await this.staffContext.resolve(auth);
-    const reason = dto.reason?.trim() || null;
+    const userId = id.toLowerCase();
+    const body = change.action === 'suspend' ? change.dto : {};
 
-    await this.database.withTransaction(async (client) => {
-      const before = await this.lockUser(client, userId);
+    try {
+      return await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimPost(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: `/api/v1/admin/users/:userId/${change.action}`,
+          key,
+          payload: { userId, body },
+        }, 200);
+        if (claim.kind === 'replay') {
+          if (claim.body.resourceId !== userId) {
+            throw new Error('Invalid stored user status result.');
+          }
+          // The admin UI caches this response. Read the current user without repeating the write.
+          return this.readUser(userId, client);
+        }
+
+        const before = await this.lockUser(client, userId);
+        if (change.action === 'suspend' || before.status === 'SUSPENDED') {
+          await this.applyChange(client, userId, before.status, staff.staffProfileId, change, requestId);
+        }
+
+        const detail = await this.readUser(userId, client);
+        await this.idempotency.completePost(client, claim.recordId, 200, { resourceId: userId });
+        return detail;
+      });
+    } catch (error) {
+      // The database checks this invariant at COMMIT, after the audit and claim writes.
+      if (typeof error === 'object' && error !== null &&
+          'code' in error && error.code === '23514' &&
+          'constraint' in error && error.constraint === 'active_super_admin_invariant') {
+        throw new ApiException(
+          ErrorCodes.Conflict,
+          'At least one active super admin must remain.',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async applyChange(
+    client: PoolClient,
+    userId: string,
+    previousStatus: string,
+    staffProfileId: string,
+    change: StatusChange,
+    requestId?: string,
+  ): Promise<void> {
+    const reason = change.action === 'suspend' ? change.dto.reason?.trim() || null : null;
+    if (change.action === 'suspend') {
       await client.query(
         `
           UPDATE app_database.users
@@ -145,36 +225,9 @@ export class AdminUsersService {
               updated_at = now()
           WHERE id = $1
         `,
-        [userId, reason, dto.suspendedUntil ?? null],
+        [userId, reason, change.dto.suspendedUntil ?? null],
       );
-      await this.audit.record(
-        {
-          actorType: 'STAFF',
-          actorStaffProfileId: staff.staffProfileId,
-          action: 'USER_SUSPENDED',
-          resourceType: 'user',
-          resourceId: userId,
-          requestId,
-          beforeData: { status: before.status },
-          afterData: { status: 'SUSPENDED' },
-          metadata: reason ? { reason } : {},
-        },
-        client,
-      );
-    });
-
-    return this.getUser(userId);
-  }
-
-  async unsuspend(
-    auth: AuthUser,
-    userId: string,
-    requestId?: string,
-  ): Promise<UserDetailDto> {
-    const staff = await this.staffContext.resolve(auth);
-
-    await this.database.withTransaction(async (client) => {
-      const before = await this.lockUser(client, userId);
+    } else {
       await client.query(
         `
           UPDATE app_database.users
@@ -187,22 +240,21 @@ export class AdminUsersService {
         `,
         [userId],
       );
-      await this.audit.record(
-        {
-          actorType: 'STAFF',
-          actorStaffProfileId: staff.staffProfileId,
-          action: 'USER_UNSUSPENDED',
-          resourceType: 'user',
-          resourceId: userId,
-          requestId,
-          beforeData: { status: before.status },
-          afterData: { status: 'ACTIVE' },
-        },
-        client,
-      );
-    });
-
-    return this.getUser(userId);
+    }
+    await this.audit.record(
+      {
+        actorType: 'STAFF',
+        actorStaffProfileId: staffProfileId,
+        action: change.action === 'suspend' ? 'USER_SUSPENDED' : 'USER_UNSUSPENDED',
+        resourceType: 'user',
+        resourceId: userId,
+        requestId,
+        beforeData: { status: previousStatus },
+        afterData: { status: change.action === 'suspend' ? 'SUSPENDED' : 'ACTIVE' },
+        metadata: reason ? { reason } : {},
+      },
+      client,
+    );
   }
 
   private async lockUser(
@@ -217,10 +269,10 @@ export class AdminUsersService {
     if (!row || row.deleted_at) {
       throw this.notFound();
     }
-    if (row.status === 'DELETED') {
+    if (row.status !== 'ACTIVE' && row.status !== 'SUSPENDED') {
       throw new ApiException(
         ErrorCodes.Conflict,
-        'Cannot change the status of a deleted user.',
+        'Only active or suspended accounts can be changed here.',
         HttpStatus.CONFLICT,
       );
     }
