@@ -165,9 +165,19 @@ describe('Preferences (e2e)', () => {
         .set('Authorization', BEARER)
         .send({ genreIds: [genreId], themeIds: [themeId], moodIds: [moodId] })
         .expect(200);
-      const body = (put.body as Envelope<{ genreIds: string[]; configuredAt: string | null }>).data;
-      expect(body.genreIds).toEqual([genreId]);
+      const body = (put.body as Envelope<{ configuredAt: string | null }>).data;
+      expect(body).toMatchObject({
+        genreIds: [genreId],
+        themeIds: [themeId],
+        moodIds: [moodId],
+      });
       expect(body.configuredAt).not.toBeNull();
+
+      const get = await request(httpServer)
+        .get('/api/v1/me/preferences')
+        .set('Authorization', BEARER)
+        .expect(200);
+      expect((get.body as Envelope<unknown>).data).toEqual(body);
     });
   });
 
