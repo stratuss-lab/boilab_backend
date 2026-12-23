@@ -11,6 +11,7 @@ import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
+import { RateLimit } from '@app/rate-limit/rate-limit.decorator';
 import {
   AccessGrantDto,
   AccessStatusDto,
@@ -24,6 +25,7 @@ import { ReaderAccessService } from './reader-access.service';
 export class ReaderAccessController {
   constructor(private readonly service: ReaderAccessService) {}
 
+  @RateLimit({ limit: 30, windowSeconds: 60, scope: 'user' })
   @Post(':bookId/access')
   @HttpCode(200)
   @ApiOperation({

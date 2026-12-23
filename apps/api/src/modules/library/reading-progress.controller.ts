@@ -11,6 +11,7 @@ import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
+import { RateLimit } from '@app/rate-limit/rate-limit.decorator';
 import {
   ListProgressQueryDto,
   ReadingProgressDto,
@@ -45,6 +46,7 @@ export class ReadingProgressController {
     return this.service.get(auth, bookId);
   }
 
+  @RateLimit({ limit: 30, windowSeconds: 60, scope: 'user' })
   @Put(':bookId')
   @ApiOperation({ summary: 'Save reading progress for a book' })
   @ApiOkResponse({ type: ReadingProgressDto })

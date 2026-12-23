@@ -11,6 +11,16 @@ jobs:
     runs-on: ubuntu-latest
 
     services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
       postgres:
         image: postgres:17-alpine
         env:
@@ -83,6 +93,8 @@ jobs:
             -f prisma/verification/assert_super_admin_behavior.sql
 
       - name: E2E tests
+        env:
+          REDIS_TEST_URL: redis://127.0.0.1:6379
         run: npm run test:e2e
 
       - name: Build applications
