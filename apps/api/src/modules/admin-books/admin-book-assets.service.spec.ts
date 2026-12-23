@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { AdminBookAssetsService } from './admin-book-assets.service';
 import type { AttachAssetDto } from './dto/attach-asset.dto';
 
@@ -63,21 +64,15 @@ function makeService(options: {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
-      if (/INSERT INTO app_database\.book_files/.test(sql)) {
-        return Promise.resolve({ rows: [{ id: 'bf1' }], rowCount: 1 });
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
       }
-      return Promise.resolve({ rows: [], rowCount: 0 });
-    },
-  );
-  const client = { query: clientQuery } as unknown as PoolClient;
-
-  const poolQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
-    (sql: string) => {
-      if (/SELECT EXISTS/.test(sql)) {
-        return Promise.resolve({
-          rows: [{ exists: options.bookExists ?? true }],
-          rowCount: 1,
-        });
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
+      if (sql.includes('SELECT id FROM app_database.books')) {
+        const rows = options.bookExists === false ? [] : [{ id: 'b1' }];
+        return Promise.resolve({ rows, rowCount: rows.length });
       }
       if (/FROM app_database\.uploads/.test(sql)) {
         const upload =
@@ -87,6 +82,16 @@ function makeService(options: {
           rowCount: upload ? 1 : 0,
         });
       }
+      if (/INSERT INTO app_database\.book_files/.test(sql)) {
+        return Promise.resolve({ rows: [{ id: 'bf1' }], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    },
+  );
+  const client = { query: clientQuery } as unknown as PoolClient;
+
+  const poolQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
+    () => {
       return Promise.resolve({ rows: [], rowCount: 0 });
     },
   );
@@ -98,13 +103,15 @@ function makeService(options: {
     ),
   } as unknown as DatabaseService;
 
-  return new AdminBookAssetsService(database, audit, staffContext);
+  return new AdminBookAssetsService(
+    database, audit, staffContext, new IdempotencyService(),
+  );
 }
 
 describe('AdminBookAssetsService', () => {
   it('attaches a CLEAN upload as the primary asset', async () => {
     const service = makeService({ upload: cleanUpload() });
-    const result = await service.attachAsset(AUTH, 'b1', DTO, 'req');
+    const result = await service.attachAsset(AUTH, 'b1', DTO, 'test-key', 'req');
     expect(result).toEqual({
       assetId: 'bf1',
       role: 'EPUB',
@@ -115,14 +122,14 @@ describe('AdminBookAssetsService', () => {
   it('404s when the book is missing', async () => {
     const service = makeService({ bookExists: false, upload: cleanUpload() });
     await expect(
-      service.attachAsset(AUTH, 'missing', DTO, 'req'),
+      service.attachAsset(AUTH, 'missing', DTO, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
   });
 
   it('404s when the upload is missing', async () => {
     const service = makeService({ upload: null });
     await expect(
-      service.attachAsset(AUTH, 'b1', DTO, 'req'),
+      service.attachAsset(AUTH, 'b1', DTO, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
   });
 
@@ -131,7 +138,7 @@ describe('AdminBookAssetsService', () => {
       upload: cleanUpload({ status: 'PROCESSING' }),
     });
     await expect(
-      service.attachAsset(AUTH, 'b1', DTO, 'req'),
+      service.attachAsset(AUTH, 'b1', DTO, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
@@ -140,7 +147,7 @@ describe('AdminBookAssetsService', () => {
       upload: cleanUpload({ checksum_sha256: null }),
     });
     await expect(
-      service.attachAsset(AUTH, 'b1', DTO, 'req'),
+      service.attachAsset(AUTH, 'b1', DTO, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
 });
