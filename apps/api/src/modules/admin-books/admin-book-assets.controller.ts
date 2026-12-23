@@ -1,13 +1,16 @@
 import {
   Body,
   Controller,
+  Headers,
   Param,
   ParseUUIDPipe,
   Post,
   Req,
 } from '@nestjs/common';
 import {
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiHeader,
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
@@ -32,13 +35,19 @@ export class AdminBookAssetsController {
   @Idempotent()
   @Post()
   @ApiOperation({ summary: 'Attach a CLEAN upload as a book asset' })
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiCreatedResponse({ type: AttachAssetResponseDto })
   attach(
     @CurrentUser() auth: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: AttachAssetDto,
     @Req() request: RequestWithId,
   ) {
-    return this.service.attachAsset(auth, bookId, dto, request.requestId);
+    return this.service.attachAsset(auth, bookId, dto, key, request.requestId);
   }
 }

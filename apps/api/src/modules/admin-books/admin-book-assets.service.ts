@@ -1,11 +1,12 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { AttachAssetDto } from './dto/attach-asset.dto';
 import type { AttachAssetResponseDto } from './dto/version-response.dto';
 
@@ -25,51 +26,37 @@ export class AdminBookAssetsService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async attachAsset(
     auth: AuthUser,
     bookId: string,
     dto: AttachAssetDto,
+    key: string,
     requestId?: string,
   ): Promise<AttachAssetResponseDto> {
     const staff = await this.staffContext.resolve(auth);
-    await this.assertBookExists(bookId);
-
-    const uploadResult = await this.database.query<UploadRow>(
-      `
-        SELECT status, s3_bucket, s3_key, file_name, content_type,
-               size_bytes, checksum_sha256
-        FROM app_database.uploads
-        WHERE id = $1
-      `,
-      [dto.uploadId],
-    );
-    const upload = uploadResult.rows[0];
-    if (!upload) {
-      throw new ApiException(
-        ErrorCodes.NotFound,
-        'Upload not found.',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-    if (upload.status !== 'CLEAN') {
-      throw new ApiException(
-        ErrorCodes.Conflict,
-        `Upload must be CLEAN to attach (current: ${upload.status}).`,
-        HttpStatus.CONFLICT,
-      );
-    }
-    if (!upload.checksum_sha256) {
-      throw new ApiException(
-        ErrorCodes.ValidationFailed,
-        'Upload has no checksum; cannot attach.',
-        HttpStatus.UNPROCESSABLE_ENTITY,
-      );
-    }
 
     try {
       return await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimPost(client, {
+          actorType: 'STAFF', actorId: staff.staffProfileId,
+          route: '/api/v1/admin/books/:bookId/assets', key,
+          payload: { bookId: bookId.toLowerCase(), body: dto },
+        }, 201);
+        if (claim.kind === 'replay') {
+          const { assetId, role, isPrimary } = claim.body;
+          if (typeof assetId !== 'string' || role !== dto.role || isPrimary !== true) {
+            throw new Error('Invalid stored asset attachment result.');
+          }
+          return { assetId, role: dto.role, isPrimary };
+        }
+
+        // Serialize replacements on the book even if no primary file exists yet.
+        await this.lockBook(client, bookId);
+        const upload = await this.loadCleanUpload(client, dto.uploadId);
+
         // Retire the current primary asset of the same role at book level.
         await client.query(
           `
@@ -117,7 +104,9 @@ export class AdminBookAssetsService {
           client,
         );
 
-        return { assetId, role: dto.role, isPrimary: true };
+        const result = { assetId, role: dto.role, isPrimary: true };
+        await this.idempotency.completePost(client, claim.recordId, 201, result);
+        return result;
       });
     } catch (error) {
       if (error instanceof ApiException) {
@@ -145,12 +134,47 @@ export class AdminBookAssetsService {
     }
   }
 
-  private async assertBookExists(bookId: string): Promise<void> {
-    const result = await this.database.query<{ exists: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM app_database.books WHERE id = $1) AS exists`,
+  private async loadCleanUpload(client: PoolClient, uploadId: string): Promise<UploadRow> {
+    const uploadResult = await client.query<UploadRow>(
+      `
+        SELECT status, s3_bucket, s3_key, file_name, content_type,
+               size_bytes, checksum_sha256
+        FROM app_database.uploads
+        WHERE id = $1 FOR SHARE
+      `,
+      [uploadId],
+    );
+    const upload = uploadResult.rows[0];
+    if (!upload) {
+      throw new ApiException(
+        ErrorCodes.NotFound,
+        'Upload not found.',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    if (upload.status !== 'CLEAN') {
+      throw new ApiException(
+        ErrorCodes.Conflict,
+        `Upload must be CLEAN to attach (current: ${upload.status}).`,
+        HttpStatus.CONFLICT,
+      );
+    }
+    if (!upload.checksum_sha256) {
+      throw new ApiException(
+        ErrorCodes.ValidationFailed,
+        'Upload has no checksum; cannot attach.',
+        HttpStatus.UNPROCESSABLE_ENTITY,
+      );
+    }
+    return upload;
+  }
+
+  private async lockBook(client: PoolClient, bookId: string): Promise<void> {
+    const result = await client.query<{ id: string }>(
+      'SELECT id FROM app_database.books WHERE id = $1 FOR UPDATE',
       [bookId],
     );
-    if (!result.rows[0].exists) {
+    if (!result.rows[0]) {
       throw new ApiException(
         ErrorCodes.NotFound,
         'Book not found.',
