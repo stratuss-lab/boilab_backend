@@ -5,6 +5,7 @@ import { CachePublic, NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
 import { Idempotent } from '@app/common/decorators/idempotent.decorator';
 import { Public } from '@app/common/decorators/public.decorator';
+import { RateLimit } from '@app/rate-limit/rate-limit.decorator';
 import {
   CreateFeedbackDto,
   FeedbackCategoriesResponseDto,
@@ -28,6 +29,7 @@ export class FeedbackController {
 
   @NoStore()
   @Idempotent()
+  @RateLimit({ limit: 10, windowSeconds: 3600, scope: 'user' })
   @Post()
   @ApiOperation({ summary: 'Submit translation/content feedback for a book' })
   @ApiCreatedResponse({ type: FeedbackDto })
