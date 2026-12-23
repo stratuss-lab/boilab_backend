@@ -2,14 +2,22 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Param,
   ParseUUIDPipe,
   Post,
   Query,
   Req,
+  UnprocessableEntityException,
 } from '@nestjs/common';
-import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiConflictResponse,
+  ApiHeader,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
@@ -44,6 +52,11 @@ export class AdminUsersController {
   }
 
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or prohibited account status change' })
   @HttpCode(200)
   @Post(':userId/suspend')
   @ApiOperation({ summary: 'Suspend a user account' })
@@ -51,13 +64,19 @@ export class AdminUsersController {
   suspend(
     @CurrentUser() auth: AuthUser,
     @Param('userId', ParseUUIDPipe) userId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: SuspendUserDto,
     @Req() request: RequestWithId,
   ) {
-    return this.service.suspend(auth, userId, dto, request.requestId);
+    return this.service.suspend(auth, userId, dto, key, request.requestId);
   }
 
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or prohibited account status change' })
   @HttpCode(200)
   @Post(':userId/unsuspend')
   @ApiOperation({ summary: 'Reactivate a suspended user account' })
@@ -65,8 +84,15 @@ export class AdminUsersController {
   unsuspend(
     @CurrentUser() auth: AuthUser,
     @Param('userId', ParseUUIDPipe) userId: string,
+    @Headers('idempotency-key') key: string,
+    @Body() body: unknown,
     @Req() request: RequestWithId,
   ) {
-    return this.service.unsuspend(auth, userId, request.requestId);
+    // Support both an absent body and the empty object used by older clients.
+    if (body !== undefined && (body === null || typeof body !== 'object' ||
+        Array.isArray(body) || Object.keys(body).length > 0)) {
+      throw new UnprocessableEntityException('Unsuspend takes no request fields.');
+    }
+    return this.service.unsuspend(auth, userId, key, request.requestId);
   }
 }
