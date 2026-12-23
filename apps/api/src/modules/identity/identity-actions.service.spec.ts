@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import type { CognitoUserInfoService } from '@app/auth/cognito-user-info.service';
@@ -41,6 +42,12 @@ function makeHarness(options: Options = {}) {
   const calls: string[] = [];
   const query = (sql: string): Promise<QueryResultLike> => {
     calls.push(sql);
+    if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+      return Promise.resolve({ rows: [{ id: 'claim' }], rowCount: 1 });
+    }
+    if (sql.includes('UPDATE app_database.idempotency_records')) {
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    }
     if (/SELECT revision FROM app_database\.users/.test(sql)) {
       const rev = options.revision === undefined ? 1 : options.revision;
       return Promise.resolve({ rows: rev === null ? [] : [{ revision: rev }], rowCount: rev === null ? 0 : 1 });
@@ -59,14 +66,17 @@ function makeHarness(options: Options = {}) {
     return Promise.resolve({ rows: [], rowCount: 0 });
   };
 
-  const database = { query: jest.fn(query) } as unknown as DatabaseService;
+  const database = {
+    query: jest.fn(query),
+    withTransaction: (op: (client: { query: typeof query }) => Promise<unknown>) => op({ query }),
+  } as unknown as DatabaseService;
   const cognitoUserInfo = {} as unknown as CognitoUserInfoService;
   const userContext = {
     resolve: jest.fn().mockResolvedValue({ userId: 'u1' }),
   } as unknown as UserContextService;
 
   return {
-    service: new IdentityService(database, cognitoUserInfo, userContext),
+    service: new IdentityService(database, cognitoUserInfo, userContext, new IdempotencyService()),
     calls,
   };
 }
@@ -107,15 +117,22 @@ describe('IdentityService (profile actions)', () => {
 
   it('requests account deletion and returns the request', async () => {
     const { service } = makeHarness();
-    const req = await service.requestAccountDeletion(AUTH, { confirmation: true });
+    const req = await service.requestAccountDeletion(AUTH, { confirmation: true }, 'test-key');
     expect(req).toMatchObject({ id: 'adr1', status: 'REQUESTED' });
   });
 
   it('returns the existing active request when one already exists', async () => {
     const { service, calls } = makeHarness({ insertReturns: false });
-    const req = await service.requestAccountDeletion(AUTH, { confirmation: true });
+    const req = await service.requestAccountDeletion(AUTH, { confirmation: true }, 'test-key');
     expect(req.id).toBe('adr1');
     expect(calls.some((c) => /FROM app_database\.account_deletion_requests/.test(c))).toBe(true);
+  });
+
+  it('does not complete a claim when the conflicting active request disappears', async () => {
+    const { service, calls } = makeHarness({ insertReturns: false, activeDeletion: null });
+    await expect(service.requestAccountDeletion(AUTH, { confirmation: true }, 'test-key'))
+      .rejects.toMatchObject({ code: ErrorCodes.Conflict });
+    expect(calls.some((sql) => sql.includes('UPDATE app_database.idempotency_records'))).toBe(false);
   });
 
   it('reports the active deletion status, or null', async () => {

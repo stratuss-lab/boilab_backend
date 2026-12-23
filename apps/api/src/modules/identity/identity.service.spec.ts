@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type {
   PoolClient,
   QueryResult,
@@ -133,6 +134,7 @@ describe('IdentityService', () => {
       database,
       cognitoUserInfo,
       userContext,
+      new IdempotencyService(),
     );
   });
 

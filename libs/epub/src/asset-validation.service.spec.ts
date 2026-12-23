@@ -30,6 +30,7 @@ function cleanReport(
 
 interface HarnessOptions {
   bookVersionId?: string | null;
+  claimed?: boolean;
   clamavEnabled?: boolean;
   clamavResult?: ClamAvResult;
   epubcheckResult?: EpubCheckReport;
@@ -41,6 +42,9 @@ function makeHarness(options: HarnessOptions = {}) {
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string, values: unknown[] = []) => {
       clientCalls.push({ sql, values });
+      if (sql.includes('UPDATE app_database.book_versions')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
       return Promise.resolve({ rows: [], rowCount: 0 });
     },
   );
@@ -67,6 +71,9 @@ function makeHarness(options: HarnessOptions = {}) {
           rows: id ? [{ id }] : [],
           rowCount: id ? 1 : 0,
         });
+      }
+      if (sql.includes('UPDATE app_database.processing_jobs') && options.claimed) {
+        return Promise.resolve({ rows: [{ id: 'existing' }], rowCount: 1 });
       }
       if (sql.includes('INSERT INTO app_database.processing_jobs')) {
         return Promise.resolve({ rows: [{ id: 'job-1' }], rowCount: 1 });
@@ -118,6 +125,7 @@ function makeHarness(options: HarnessOptions = {}) {
 
   return {
     service,
+    poolQuery,
     clientCalls,
     withTransaction,
     download,
@@ -135,6 +143,24 @@ function uploadStatusWrites(
 }
 
 describe('AssetValidationService', () => {
+  it('does not rescan or insert a second job after losing a queue claim', async () => {
+    const { service, download, poolQuery } = makeHarness();
+    await expect(service.validateUpload('u1', { jobId: 'existing', bookVersionId: null }))
+      .rejects.toThrow('no longer queued');
+    expect(download).not.toHaveBeenCalled();
+    const sql = poolQuery.mock.calls.map(([text]) => text).join(' ');
+    expect(sql).toContain("WHERE id = $1 AND status = 'QUEUED'");
+    expect(sql).not.toContain('INSERT INTO app_database.processing_jobs');
+  });
+
+  it('writes results for the queued version instead of an arbitrary version', async () => {
+    const { service, clientCalls } = makeHarness({ claimed: true, bookVersionId: 'wrong' });
+    const result = await service.validateUpload('u1', { jobId: 'existing', bookVersionId: 'correct' });
+    expect(result).toMatchObject({ bookVersionId: 'correct', jobId: 'existing' });
+    expect(clientCalls.find((c) => c.sql.includes('UPDATE app_database.book_versions'))?.values)
+      .toEqual(['correct', 'PASS', 'u1']);
+  });
+
   it('certifies a clean EPUB and updates upload + version + job', async () => {
     const { service, clientCalls, withTransaction, epubRun } =
       makeHarness({ bookVersionId: 'bv1' });

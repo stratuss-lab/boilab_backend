@@ -1,3 +1,4 @@
+import { IdempotencyCleanupService } from './maintenance/idempotency-cleanup.service';
 import { Logger } from '@nestjs/common';
 import type { INestApplicationContext } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -10,6 +11,7 @@ import { WorkerModule } from './worker.module';
 
 const bootstrapLogger = new Logger('WorkerBootstrap');
 
+const CLEANUP_COMMAND = 'cleanup-idempotency';
 const PARTITION_MAINTENANCE_COMMAND = 'partition-maintenance';
 const VALIDATE_ASSET_COMMAND = 'validate-asset';
 const BOOTSTRAP_SUPER_ADMIN_COMMAND = 'bootstrap-super-admin';
@@ -97,6 +99,7 @@ async function bootstrap(): Promise<void> {
   const command = process.argv[2];
 
   if (
+    command !== CLEANUP_COMMAND &&
     command !== PARTITION_MAINTENANCE_COMMAND &&
     command !== VALIDATE_ASSET_COMMAND &&
     command !== BOOTSTRAP_SUPER_ADMIN_COMMAND &&
@@ -105,6 +108,7 @@ async function bootstrap(): Promise<void> {
     throw new Error(
       `Unsupported worker command "${command ?? '<none>'}". ` +
         `Supported commands: "${PROCESS_JOBS_COMMAND} [intervalMs|--once]", ` +
+        `"${CLEANUP_COMMAND} [batchSize]", ` +
         `"${PARTITION_MAINTENANCE_COMMAND}", ` +
         `"${VALIDATE_ASSET_COMMAND} <uploadId>", ` +
         `"${BOOTSTRAP_SUPER_ADMIN_COMMAND} <subject> [email] [issuer]".`,
@@ -117,7 +121,16 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   try {
-    if (command === PARTITION_MAINTENANCE_COMMAND) {
+    if (command === CLEANUP_COMMAND) {
+      const raw = process.argv[3];
+      if (process.argv.length > 4 || (raw !== undefined && !/^[1-9]\d*$/.test(raw))) {
+        throw new Error('Expected cleanup-idempotency [batchSize].');
+      }
+      const removed = await app.get(IdempotencyCleanupService).run(
+        raw === undefined ? undefined : Number(raw),
+      );
+      bootstrapLogger.log(`Removed ${removed} expired idempotency record(s).`);
+    } else if (command === PARTITION_MAINTENANCE_COMMAND) {
       await runPartitionMaintenance(app);
     } else if (command === VALIDATE_ASSET_COMMAND) {
       await runAssetValidation(app);

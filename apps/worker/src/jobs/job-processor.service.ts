@@ -1,11 +1,11 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { DatabaseService } from '@app/database/database.service';
 import { AssetValidationService } from '@app/epub/asset-validation.service';
 
 interface QueuedJobRow {
   id: string;
   resource_id: string | null;
-  payload: { uploadId?: string } | null;
+  resource_type: string | null;
 }
 
 /**
@@ -27,18 +27,21 @@ export class JobProcessorService {
   async drainOnce(batchSize = 10): Promise<number> {
     const queued = await this.database.query<QueuedJobRow>(
       `
-        SELECT id, resource_id, payload
+        SELECT id, resource_id, resource_type
         FROM app_database.processing_jobs
         WHERE status = 'QUEUED' AND job_type = 'ASSET_VALIDATION'
-        ORDER BY created_at ASC
+          AND available_at <= statement_timestamp()
+        ORDER BY created_at ASC, id
         LIMIT $1
       `,
       [batchSize],
     );
 
     for (const job of queued.rows) {
-      const uploadId =
-        job.payload?.uploadId ?? (await this.uploadForVersion(job.resource_id));
+      const bookVersionId = job.resource_type === 'book_version' ? job.resource_id : null;
+      const uploadId = job.resource_type === 'upload'
+        ? job.resource_id
+        : await this.uploadForVersion(bookVersionId);
       if (!uploadId) {
         await this.failJob(job.id, 'No source upload to validate.');
         continue;
@@ -46,6 +49,7 @@ export class JobProcessorService {
       try {
         const outcome = await this.validation.validateUpload(uploadId, {
           jobId: job.id,
+          bookVersionId,
         });
         this.logger.log(
           JSON.stringify({
@@ -57,7 +61,11 @@ export class JobProcessorService {
           }),
         );
       } catch (error) {
-        // validateUpload already marks its job FAILED; log for visibility.
+        // Upload lookup happens before the claim. Never overwrite another worker's claim.
+        if (error instanceof NotFoundException) {
+          await this.failJob(job.id, 'Source upload not found.');
+          continue;
+        }
         this.logger.error(
           `Validation job ${job.id} failed: ${
             error instanceof Error ? error.message : 'unknown error'
@@ -116,8 +124,9 @@ export class JobProcessorService {
             error_code = 'VALIDATION_ERROR',
             error_message = $2,
             failed_at = now(),
+            updated_at = now(),
             completed_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND status = 'QUEUED' AND job_type = 'ASSET_VALIDATION'
       `,
       [jobId, message],
     );
