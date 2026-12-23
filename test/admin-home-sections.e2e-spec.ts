@@ -53,7 +53,11 @@ describe('Admin Home Sections (e2e)', () => {
       imports: [AppModule],
     })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(FAKE_STAFF_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'reviewer-only' ? { ...FAKE_STAFF_AUTH, groups: ['REVIEWER'] } : FAKE_STAFF_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -115,6 +119,10 @@ describe('Admin Home Sections (e2e)', () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
+        await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
         await client.query(
           `DELETE FROM app_database.home_section_books WHERE home_section_id IN
              (SELECT id FROM app_database.home_sections WHERE key LIKE $1)`,
@@ -248,5 +256,95 @@ describe('Admin Home Sections (e2e)', () => {
       .get(`/api/v1/admin/home-sections/${randomUUID()}`)
       .set('Authorization', BEARER)
       .expect(404);
+  });
+
+  async function claims(key: string) {
+    const result = await db.query(
+      `SELECT route, response_status, response_body FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, key],
+    );
+    return result.rows;
+  }
+
+  function create(key: string, body: object, bearer = BEARER) {
+    return request(httpServer).post('/api/v1/admin/home-sections')
+      .set('Authorization', bearer).set('Idempotency-Key', key).send(body);
+  }
+
+  it('creates one section and one audit event for five concurrent attempts', async () => {
+    const key = randomUUID();
+    const body = { key: `${KEY}-retry`, type: 'CUSTOM', title: 'Retry' };
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => create(key, body).expect(201)),
+    );
+    const { id } = (responses[0].body as Envelope<SectionDetail>).data;
+    for (const response of responses) {
+      expect(response.body).toMatchObject({ data: { id, revision: 1 } });
+    }
+    const saved = await db.query('SELECT id FROM app_database.home_sections WHERE key = $1', [body.key]);
+    expect(saved.rows).toEqual([{ id }]);
+    const audit = await db.query(
+      `SELECT id FROM app_database.audit_logs WHERE action = 'HOME_SECTION_CREATED' AND resource_id = $1`,
+      [id],
+    );
+    expect(audit.rows).toHaveLength(1);
+    expect(await claims(key)).toEqual([{
+      route: '/api/v1/admin/home-sections', response_status: 201, response_body: { resourceId: id },
+    }]);
+  });
+
+  it('returns later edits and ordered books without replaying the initial write', async () => {
+    const key = randomUUID();
+    const body = { key: `${KEY}-current`, title: 'Before', type: 'CUSTOM' };
+    const first = await create(key, body).expect(201);
+    const { id } = (first.body as Envelope<SectionDetail>).data;
+    await request(httpServer).patch(`/api/v1/admin/home-sections/${id}`)
+      .set('Authorization', BEARER).set('If-Match', '"1"').send({ title: 'Edited' }).expect(200);
+    await request(httpServer).put(`/api/v1/admin/home-sections/${id}/books`)
+      .set('Authorization', BEARER).send({ bookIds: [bookB, bookA] }).expect(200);
+    const retry = await create(key, body).expect(201);
+    expect(retry.body).toMatchObject({
+      data: {
+        id, revision: 3, title: 'Edited',
+        books: [{ bookId: bookB, displayOrder: 0 }, { bookId: bookA, displayOrder: 1 }],
+      },
+    });
+  });
+
+  it('compares nested configuration, preserves array order and checks current role', async () => {
+    const key = randomUUID();
+    const base = { key: `${KEY}-config`, title: 'Config', type: 'CUSTOM' };
+    const body = { ...base, config: { layout: { rows: 2, order: [1, 2] } } };
+    await create(key, body).expect(201);
+    await create(key, { ...base, config: { layout: { order: [1, 2], rows: 2 } } }).expect(201);
+    await create(key, { ...base, config: { layout: { rows: 2, order: [2, 1] } } }).expect(409);
+    await create(key, { ...body, key: `${KEY}-different` }).expect(409);
+    await create(key, body, 'Bearer reviewer-only').expect(403);
+  });
+
+  it('releases failed claims for duplicate section keys and missing collections', async () => {
+    const key = randomUUID();
+    const body = { key: `${KEY}-duplicate`, title: 'Duplicate', type: 'CUSTOM' };
+    await create(randomUUID(), body).expect(201);
+    await create(key, body).expect(409);
+    expect(await claims(key)).toEqual([]);
+    const corrected = { ...body, key: `${KEY}-corrected` };
+    await create(key, { ...corrected, type: 'COLLECTION', collectionId: randomUUID() }).expect(422);
+    expect(await claims(key)).toEqual([]);
+    await create(key, corrected).expect(201);
+  });
+
+  it('requires an idempotency header and chooses one concurrent payload per key', async () => {
+    const key = randomUUID();
+    const body = { key: `${KEY}-winner`, title: 'Race', type: 'CUSTOM' };
+    await request(httpServer).post('/api/v1/admin/home-sections')
+      .set('Authorization', BEARER).send(body).expect(428);
+    const results = await Promise.all([
+      create(key, body),
+      create(key, { ...body, key: `${KEY}-other` }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(await claims(key)).toHaveLength(1);
   });
 });

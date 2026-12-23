@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Injectable,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -19,6 +20,8 @@ export interface CreateUploadUrlInput {
   key: string;
   /** Required Content-Type the client must send on the PUT. */
   contentType: string;
+  /** A retry can only reuse the original upload window. */
+  notAfter?: Date;
 }
 
 export interface PresignedUpload {
@@ -107,6 +110,16 @@ export class StorageService {
   ): Promise<PresignedUpload> {
     const client = this.requireS3();
 
+    // Use one whole-second clock for the signature and the persisted deadline.
+    const signingDate = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const start = signingDate.getTime();
+    const expiresIn = input.notAfter === undefined
+      ? this.uploadTtlSeconds
+      : Math.min(this.uploadTtlSeconds, Math.floor((input.notAfter.getTime() - start) / 1000));
+    if (!Number.isFinite(expiresIn) || expiresIn < 1) {
+      throw new ConflictException('Upload window expired. Start a new upload.');
+    }
+
     const url = await presignS3Url(
       client,
       new PutObjectCommand({
@@ -114,13 +127,14 @@ export class StorageService {
         Key: input.key,
         ContentType: input.contentType,
       }),
-      { expiresIn: this.uploadTtlSeconds },
+      { expiresIn, signingDate },
     );
 
-    return {
-      url,
-      expiresAt: this.expiryIso(this.uploadTtlSeconds),
-    };
+    const deadline = start + expiresIn * 1000;
+    if (deadline <= Date.now()) {
+      throw new ConflictException('Upload window expired. Start a new upload.');
+    }
+    return { url, expiresAt: new Date(deadline).toISOString() };
   }
 
   /**

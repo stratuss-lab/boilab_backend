@@ -1,4 +1,4 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { getSignedUrl as presignS3Url } from '@aws-sdk/s3-request-presigner';
 import { getSignedUrl as signCloudFrontUrl } from '@aws-sdk/cloudfront-signer';
@@ -98,7 +98,50 @@ describe('StorageService', () => {
     const [, command, options] = presignS3.mock
       .calls[0] as unknown as S3Call;
     expect(command.__command).toBe('put');
-    expect(options).toEqual({ expiresIn: 900 });
+    expect(options).toMatchObject({ expiresIn: 900 });
+    expect(options).toHaveProperty('signingDate');
+  });
+
+  it('limits a retry to whole seconds remaining before the original expiry', async () => {
+    const service = new StorageService(configFrom(BASE));
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_750);
+    try {
+      const result = await service.createUploadUrl({
+        key: 'quarantine/test', contentType: 'image/png',
+        notAfter: new Date(1_800_000_030_550),
+      });
+      const [, , options] = presignS3.mock.calls[0] as unknown as S3Call;
+      expect(options).toEqual({ expiresIn: 30, signingDate: new Date(1_800_000_000_000) });
+      expect(Date.parse(result.expiresAt)).toBe(1_800_000_030_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('rejects expired or invalid upload deadlines before signing', async () => {
+    const service = new StorageService(configFrom(BASE));
+    for (const notAfter of [new Date(0), new Date(NaN)]) {
+      await expect(service.createUploadUrl({
+        key: 'quarantine/test', contentType: 'image/png', notAfter,
+      })).rejects.toBeInstanceOf(ConflictException);
+    }
+    expect(presignS3).not.toHaveBeenCalled();
+  });
+
+  it('does not return a URL that expired while signing', async () => {
+    const service = new StorageService(configFrom(BASE));
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      presignS3.mockImplementationOnce(() => {
+        clock.mockReturnValue(1_800_000_015_000);
+        return Promise.resolve('https://s3.example/signed');
+      });
+      await expect(service.createUploadUrl({
+        key: 'quarantine/test', contentType: 'image/png', notAfter: new Date(1_800_000_010_000),
+      })).rejects.toBeInstanceOf(ConflictException);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('throws ServiceUnavailable for uploads when storage is not configured', async () => {
