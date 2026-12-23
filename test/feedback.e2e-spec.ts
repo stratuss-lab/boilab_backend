@@ -35,6 +35,7 @@ describe('Feedback (e2e)', () => {
   let staffUserId: string;
   let staffProfileId: string;
   let readerUserId: string;
+  let otherReaderId: string;
   let languageId: string;
   let bookId: string;
   let draftBookId: string;
@@ -44,7 +45,11 @@ describe('Feedback (e2e)', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(READER_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'second-reader' ? { ...READER_AUTH, sub: SUBJECT + '-other' } : READER_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -59,7 +64,7 @@ describe('Feedback (e2e)', () => {
         errorHttpStatusCode: HttpStatus.UNPROCESSABLE_ENTITY,
       }),
     );
-    await app.init();
+    await app.listen(0, '127.0.0.1');
     httpServer = app.getHttpServer() as Server;
     db = moduleRef.get(DatabaseService);
 
@@ -74,13 +79,14 @@ describe('Feedback (e2e)', () => {
     staffProfileId = staff.rows[0].id;
 
     const reader = await db.query<{ id: string }>(
-      `INSERT INTO app_database.users (status) VALUES ('ACTIVE') RETURNING id`,
+      `INSERT INTO app_database.users (status) VALUES ('ACTIVE'), ('ACTIVE') RETURNING id`,
     );
     readerUserId = reader.rows[0].id;
+    otherReaderId = reader.rows[1].id;
     await db.query(
       `INSERT INTO app_database.user_auth_identities (user_id, provider, issuer, subject)
-       VALUES ($1, 'COGNITO', $2, $3)`,
-      [readerUserId, ISSUER, SUBJECT],
+       VALUES ($1, 'COGNITO', $2, $3), ($4, 'COGNITO', $2, $5)`,
+      [readerUserId, ISSUER, SUBJECT, otherReaderId, SUBJECT + '-other'],
     );
 
     const lang = await db.query<{ id: string }>(
@@ -137,12 +143,18 @@ describe('Feedback (e2e)', () => {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
         const ids = [bookId, draftBookId];
+        const readers = [readerUserId, otherReaderId];
+        await client.query(
+          `DELETE FROM app_database.idempotency_records
+           WHERE actor_type = 'USER' AND actor_id = ANY($1::uuid[])`,
+          [readers],
+        );
         await client.query(
           `DELETE FROM app_database.feedback_status_history
-             WHERE feedback_id IN (SELECT id FROM app_database.feedback WHERE user_id = $1)`,
-          [readerUserId],
+             WHERE feedback_id IN (SELECT id FROM app_database.feedback WHERE user_id = ANY($1::uuid[]))`,
+          [readers],
         );
-        await client.query('DELETE FROM app_database.feedback WHERE user_id = $1', [readerUserId]);
+        await client.query('DELETE FROM app_database.feedback WHERE user_id = ANY($1::uuid[])', [readers]);
         if (categoryCreated) {
           await client.query(`DELETE FROM app_database.feedback_categories WHERE code = 'TYPO'`);
         }
@@ -150,10 +162,10 @@ describe('Feedback (e2e)', () => {
         await client.query('DELETE FROM app_database.book_versions WHERE book_id = ANY($1::uuid[])', [ids]);
         await client.query('DELETE FROM app_database.books WHERE id = ANY($1::uuid[])', [ids]);
         await client.query('DELETE FROM app_database.languages WHERE id = $1', [languageId]);
-        await client.query('DELETE FROM app_database.user_auth_identities WHERE user_id = $1', [readerUserId]);
+        await client.query('DELETE FROM app_database.user_auth_identities WHERE user_id = ANY($1::uuid[])', [readers]);
         await client.query('DELETE FROM app_database.staff_profiles WHERE id = $1', [staffProfileId]);
         await client.query('DELETE FROM app_database.users WHERE id = ANY($1::uuid[])', [
-          [readerUserId, staffUserId],
+          [...readers, staffUserId],
         ]);
       });
     }
@@ -225,5 +237,90 @@ describe('Feedback (e2e)', () => {
       .set('Idempotency-Key', randomUUID())
       .send(body({ bookId: draftBookId }))
       .expect(404);
+  });
+
+  const submit = (key: string, changes: Record<string, unknown> = {}, token = BEARER) =>
+    request(httpServer)
+      .post('/api/v1/feedback')
+      .set('Authorization', token)
+      .set('Idempotency-Key', key)
+      .send(body(changes));
+
+  it('replays a matching submission even if nested JSON keys are reordered', async () => {
+    const key = randomUUID();
+    const first = await submit(key, { locator: { href: 'ch1.xhtml', locations: { position: 2 } } })
+      .expect(201);
+    const retry = await submit(key, { locator: { locations: { position: 2 }, href: 'ch1.xhtml' } })
+      .expect(201);
+    const data = (first.body as Envelope<{ id: string }>).data;
+    expect((retry.body as Envelope<unknown>).data).toEqual(data);
+    const record = await db.query(
+      `SELECT status, response_status, response_body, expires_at > now() AS active
+       FROM app_database.idempotency_records WHERE actor_id = $1 AND idempotency_key = $2`,
+      [readerUserId, key],
+    );
+    expect(record.rows).toEqual([{
+      status: 'COMPLETED', response_status: 201, response_body: { resourceId: data.id }, active: true,
+    }]);
+  });
+
+  it('rejects a changed payload with 409 and preserves the original result', async () => {
+    const key = randomUUID();
+    const first = await submit(key).expect(201);
+    const conflict = await submit(key, { selectedText: 'other' }).expect(409);
+    expect(conflict.body).toMatchObject({ error: { code: 'CONFLICT' } });
+    const retry = await submit(key).expect(201);
+    expect((retry.body as Envelope<unknown>).data).toEqual((first.body as Envelope<unknown>).data);
+  });
+
+  it('persists one feedback and one history row for concurrent identical requests', async () => {
+    const key = randomUUID();
+    const comment = 'parallel-' + key;
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => submit(key, { comment }).expect(201)),
+    );
+    const ids = responses.map((res) => (res.body as Envelope<{ id: string }>).data.id);
+    expect(new Set(ids).size).toBe(1);
+    const saved = await db.query(
+      `SELECT f.id, count(h.id)::int AS history_count FROM app_database.feedback f
+       LEFT JOIN app_database.feedback_status_history h ON h.feedback_id = f.id
+       WHERE f.user_id = $1 AND f.comment = $2 GROUP BY f.id`,
+      [readerUserId, comment],
+    );
+    expect(saved.rows).toEqual([{ id: ids[0], history_count: 1 }]);
+  });
+
+  it('releases the claim when the business transaction fails', async () => {
+    const key = randomUUID();
+    await submit(key, { bookId: draftBookId }).expect(404);
+    const pending = await db.query(
+      'SELECT id FROM app_database.idempotency_records WHERE actor_id = $1 AND idempotency_key = $2',
+      [readerUserId, key],
+    );
+    expect(pending.rowCount).toBe(0);
+    await submit(key).expect(201);
+  });
+
+  it('keeps the same key independent across two authenticated users', async () => {
+    const key = randomUUID();
+    const first = await submit(key).expect(201);
+    const other = await submit(key, {}, 'Bearer second-reader').expect(201);
+    const id = (first.body as Envelope<{ id: string }>).data.id;
+    expect((other.body as Envelope<{ id: string }>).data.id).not.toBe(id);
+    await request(httpServer).get('/api/v1/me/feedback/' + id)
+      .set('Authorization', 'Bearer second-reader').expect(404);
+  });
+
+  it('permits a new submission after the replay window expires', async () => {
+    const key = randomUUID();
+    const first = await submit(key).expect(201);
+    await db.query(
+      `UPDATE app_database.idempotency_records SET expires_at = now() - interval '1 minute'
+       WHERE actor_id = $1 AND idempotency_key = $2`,
+      [readerUserId, key],
+    );
+    const after = await submit(key, { selectedText: 'new selection' }).expect(201);
+    expect((after.body as Envelope<{ id: string }>).data.id)
+      .not.toBe((first.body as Envelope<{ id: string }>).data.id);
   });
 });

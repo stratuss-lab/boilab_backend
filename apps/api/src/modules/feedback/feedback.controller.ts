@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
-import { ApiCreatedResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Headers, Post } from '@nestjs/common';
+import { ApiConflictResponse, ApiCreatedResponse, ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { CachePublic, NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
@@ -32,11 +32,14 @@ export class FeedbackController {
   @RateLimit({ limit: 10, windowSeconds: 3600, scope: 'user' })
   @Post()
   @ApiOperation({ summary: 'Submit translation/content feedback for a book' })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: '8-128 characters. Reuse for retries within 24 hours.' })
+  @ApiConflictResponse({ description: 'Idempotency key conflict' })
   @ApiCreatedResponse({ type: FeedbackDto })
   create(
     @CurrentUser() auth: AuthUser,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CreateFeedbackDto,
   ): Promise<FeedbackDto> {
-    return this.service.create(auth, dto);
+    return this.service.create(auth, dto, key);
   }
 }
