@@ -12,7 +12,9 @@ import {
   Res,
 } from '@nestjs/common';
 import {
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiHeader,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
@@ -51,15 +53,21 @@ export class AdminLanguagesController {
 
   @MinimumRole('EDITOR')
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or duplicate resource' })
   @Post()
   @ApiOperation({ summary: 'Create a language' })
   @ApiCreatedResponse({ type: LanguageItemDto })
   create(
     @CurrentUser() auth: AuthUser,
     @Body() dto: CreateLanguageDto,
+    @Headers('idempotency-key') key: string,
     @Req() request: RequestWithId,
   ) {
-    return this.service.create(auth, dto, request.requestId);
+    return this.service.create(auth, dto, key, request.requestId);
   }
 
   @Get(':id')

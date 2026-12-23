@@ -11,9 +11,12 @@ import {
   Query,
   Req,
   Res,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import {
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiHeader,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
@@ -49,6 +52,13 @@ export abstract class AdminTaxonomyBaseController {
 
   constructor(protected readonly service: AdminTaxonomyService) {}
 
+  private requireEmptyBody(body: unknown): void {
+    if (body === undefined) return;
+    if (body === null || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+      throw new UnprocessableEntityException('Archive and restore take no request fields.');
+    }
+  }
+
   @Get()
   @ApiOperation({ summary: 'List taxonomy terms with filters' })
   @ApiOkResponse({ type: TaxonomyListResponseDto })
@@ -58,15 +68,21 @@ export abstract class AdminTaxonomyBaseController {
 
   @MinimumRole('EDITOR')
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or duplicate resource' })
   @Post()
   @ApiOperation({ summary: 'Create a taxonomy term' })
   @ApiCreatedResponse({ type: TaxonomyItemDto })
   create(
     @CurrentUser() auth: AuthUser,
     @Body() dto: CreateTaxonomyDto,
+    @Headers('idempotency-key') key: string,
     @Req() request: RequestWithId,
   ) {
-    return this.service.create(this.kind, auth, dto, request.requestId);
+    return this.service.create(this.kind, auth, dto, key, request.requestId);
   }
 
   @Get(':id')
@@ -110,6 +126,11 @@ export abstract class AdminTaxonomyBaseController {
 
   @MinimumRole('EDITOR')
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or duplicate resource' })
   @HttpCode(200)
   @Post(':id/archive')
   @ApiOperation({ summary: 'Archive a taxonomy term' })
@@ -117,13 +138,21 @@ export abstract class AdminTaxonomyBaseController {
   archive(
     @CurrentUser() auth: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @Headers('idempotency-key') key: string,
     @Req() request: RequestWithId,
   ) {
-    return this.service.archive(this.kind, auth, id, request.requestId);
+    this.requireEmptyBody(body);
+    return this.service.archive(this.kind, auth, id, key, request.requestId);
   }
 
   @MinimumRole('EDITOR')
   @Idempotent()
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Key conflict or duplicate resource' })
   @HttpCode(200)
   @Post(':id/restore')
   @ApiOperation({ summary: 'Restore an archived taxonomy term' })
@@ -131,9 +160,12 @@ export abstract class AdminTaxonomyBaseController {
   restore(
     @CurrentUser() auth: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @Headers('idempotency-key') key: string,
     @Req() request: RequestWithId,
   ) {
-    return this.service.restore(this.kind, auth, id, request.requestId);
+    this.requireEmptyBody(body);
+    return this.service.restore(this.kind, auth, id, key, request.requestId);
   }
 }
 

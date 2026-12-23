@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { CreatePersonDto } from './dto/create-person.dto';
 import type { UpdatePersonDto } from './dto/update-person.dto';
 import type { ListPeopleQueryDto } from './dto/list-people-query.dto';
@@ -42,6 +43,7 @@ export class PeopleAdminService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async list(
@@ -114,16 +116,29 @@ export class PeopleAdminService {
     kind: PersonKind,
     auth: AuthUser,
     dto: CreatePersonDto,
+    key: string,
     requestId?: string,
   ): Promise<PersonItemDto> {
     const staff = await this.staffContext.resolve(auth);
     const table = PERSON_TABLE[kind];
     const name = dto.name.trim().normalize('NFKC');
     const sortName = this.normalizeNullable(dto.sortName);
-    const slug = await this.buildUniqueSlug(table, name);
 
     try {
       const created = await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimCreate(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: `/api/v1/admin/${table}`,
+          key,
+          payload: dto,
+        });
+        if (claim.kind === 'replay') {
+          const existing = await this.fetch(kind, claim.resourceId, client);
+          if (!existing) throw this.notFound(kind);
+          return existing;
+        }
+        const slug = await this.buildUniqueSlug(client, table, name);
         const inserted = await client.query<PersonRow>(
           `
             INSERT INTO app_database.${table}
@@ -158,6 +173,7 @@ export class PeopleAdminService {
           client,
         );
 
+        await this.idempotency.completeCreate(client, claim.recordId, row.id);
         return row;
       });
 
@@ -273,18 +289,20 @@ export class PeopleAdminService {
     kind: PersonKind,
     auth: AuthUser,
     id: string,
+    key: string,
     requestId?: string,
   ): Promise<PersonItemDto> {
-    return this.setActive(kind, auth, id, false, requestId);
+    return this.setActive(kind, auth, id, false, key, requestId);
   }
 
   async restore(
     kind: PersonKind,
     auth: AuthUser,
     id: string,
+    key: string,
     requestId?: string,
   ): Promise<PersonItemDto> {
-    return this.setActive(kind, auth, id, true, requestId);
+    return this.setActive(kind, auth, id, true, key, requestId);
   }
 
   private async setActive(
@@ -292,12 +310,35 @@ export class PeopleAdminService {
     auth: AuthUser,
     id: string,
     active: boolean,
+    key: string,
     requestId?: string,
   ): Promise<PersonItemDto> {
     const staff = await this.staffContext.resolve(auth);
     const table = PERSON_TABLE[kind];
 
+    const resourceId = id.toLowerCase();
+    const action = active ? 'restore' : 'archive';
     const updated = await this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimPost(client, {
+        actorType: 'STAFF',
+        actorId: staff.staffProfileId,
+        route: `/api/v1/admin/${table}/:id/${action}`,
+        key,
+        payload: { resourceId },
+      }, 200);
+      if (claim.kind === 'replay' && claim.body.resourceId !== resourceId) {
+        throw new Error('Invalid stored status result.');
+      }
+
+      // Serialize fresh decisions on this row. A retry only reads current state.
+      const current = await this.fetch(kind, resourceId, client, claim.kind === 'new');
+      if (!current) throw this.notFound(kind);
+      if (claim.kind === 'replay') return current;
+      if (current.is_active === active) {
+        await this.idempotency.completePost(client, claim.recordId, 200, { resourceId });
+        return current;
+      }
+
       const result = await client.query<PersonRow>(
         `
           UPDATE app_database.${table}
@@ -309,7 +350,7 @@ export class PeopleAdminService {
           RETURNING id, name, sort_name, slug, bio, website, is_active,
                     archived_at, revision, created_at, updated_at
         `,
-        [id, active],
+        [resourceId, active],
       );
       const row = result.rows[0];
       if (!row) {
@@ -322,12 +363,13 @@ export class PeopleAdminService {
           actorStaffProfileId: staff.staffProfileId,
           action: active ? `${kind}_RESTORED` : `${kind}_ARCHIVED`,
           resourceType: PERSON_RESOURCE[kind],
-          resourceId: id,
+          resourceId,
           requestId,
         },
         client,
       );
 
+      await this.idempotency.completePost(client, claim.recordId, 200, { resourceId });
       return row;
     });
 
@@ -337,17 +379,20 @@ export class PeopleAdminService {
   private async fetch(
     kind: PersonKind,
     id: string,
+    client?: PoolClient,
+    lock = false,
   ): Promise<PersonRow | null> {
     const table = PERSON_TABLE[kind];
-    const result = await this.database.query<PersonRow>(
-      `
+    const sql = `
         SELECT id, name, sort_name, slug, bio, website, is_active,
                archived_at, revision, created_at, updated_at
         FROM app_database.${table}
         WHERE id = $1
-      `,
-      [id],
-    );
+        ${lock ? 'FOR UPDATE' : ''}
+      `;
+    const result = client
+      ? await client.query<PersonRow>(sql, [id])
+      : await this.database.query<PersonRow>(sql, [id]);
     return result.rows[0] ?? null;
   }
 
@@ -368,11 +413,12 @@ export class PeopleAdminService {
   }
 
   private async buildUniqueSlug(
+    client: PoolClient,
     table: string,
     name: string,
   ): Promise<string> {
     const base = this.slugify(name);
-    const existing = await this.database.query<{ exists: boolean }>(
+    const existing = await client.query<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM app_database.${table} WHERE slug = $1) AS exists`,
       [base],
     );
