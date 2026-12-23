@@ -34,13 +34,18 @@ describe('Admin Users + Audit (e2e)', () => {
   let staffUserId: string;
   let staffProfileId: string;
   let targetUserId: string;
+  const extraUserIds: string[] = [];
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(FAKE_STAFF_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'editor-only' ? { ...FAKE_STAFF_AUTH, groups: ['EDITOR'] } : FAKE_STAFF_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -104,6 +109,10 @@ describe('Admin Users + Audit (e2e)', () => {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
         await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
+        await client.query(
           'DELETE FROM app_database.audit_logs WHERE actor_staff_profile_id = $1',
           [staffProfileId],
         );
@@ -121,7 +130,7 @@ describe('Admin Users + Audit (e2e)', () => {
         );
         await client.query(
           'DELETE FROM app_database.users WHERE id = ANY($1::uuid[])',
-          [[staffUserId, targetUserId]],
+          [[staffUserId, targetUserId, ...extraUserIds]],
         );
       });
     }
@@ -222,5 +231,142 @@ describe('Admin Users + Audit (e2e)', () => {
       .get(`/api/v1/admin/audit-logs/${randomUUID()}`)
       .set('Authorization', BEARER)
       .expect(404);
+  });
+
+  async function createTarget(status: 'ACTIVE' | 'SUSPENDED' | 'DISABLED' = 'ACTIVE') {
+    const result = await db.query<{ id: string }>(
+      'INSERT INTO app_database.users (status) VALUES ($1) RETURNING id',
+      [status],
+    );
+    const id = result.rows[0].id;
+    extraUserIds.push(id);
+    return id;
+  }
+
+  function change(
+    id: string,
+    action: 'suspend' | 'unsuspend',
+    key: string,
+    body: object = {},
+    bearer = BEARER,
+  ) {
+    return request(httpServer)
+      .post(`/api/v1/admin/users/${id}/${action}`)
+      .set('Authorization', bearer)
+      .set('Idempotency-Key', key)
+      .send(body);
+  }
+
+  async function expectState(id: string, status: string, changes: number) {
+    const saved = await db.query(
+      `SELECT u.status, u.revision,
+         (SELECT count(*)::int FROM app_database.audit_logs
+          WHERE actor_staff_profile_id = $2 AND resource_type = 'user' AND resource_id = u.id) AS audits
+       FROM app_database.users u WHERE u.id = $1`,
+      [id, staffProfileId],
+    );
+    expect(saved.rows).toEqual([{ status, revision: 1 + changes, audits: changes }]);
+  }
+
+  async function claims(key: string) {
+    const result = await db.query(
+      `SELECT route, response_body, response_status FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, key],
+    );
+    return result.rows;
+  }
+
+  for (const action of ['suspend', 'unsuspend'] as const) {
+    it(`applies five concurrent ${action} requests once and binds the key to its target`, async () => {
+      const id = await createTarget(action === 'suspend' ? 'ACTIVE' : 'SUSPENDED');
+      const status = action === 'suspend' ? 'SUSPENDED' : 'ACTIVE';
+      const body = action === 'suspend' ? { reason: 'repeat' } : {};
+      const key = randomUUID();
+      const replies = await Promise.all(
+        Array.from({ length: 5 }, () => change(id, action, key, body).expect(200)),
+      );
+      for (const reply of replies) {
+        expect(reply.body).toMatchObject({ data: { id, status, revision: 2 } });
+      }
+      await change(randomUUID(), action, key, body).expect(409);
+      await expectState(id, status, 1);
+      expect(await claims(key)).toEqual([{
+        route: `/api/v1/admin/users/:userId/${action}`,
+        response_body: { resourceId: id },
+        response_status: 200,
+      }]);
+    });
+  }
+
+  it('returns current detail on a late retry without reversing a newer decision', async () => {
+    const id = await createTarget();
+    const key = randomUUID();
+    await change(id, 'suspend', key, { reason: 'first' }).expect(200);
+    await change(id, 'unsuspend', key).expect(200);
+    const active = await change(id.toUpperCase(), 'suspend', key, { reason: 'first' }).expect(200);
+    expect(active.body).toMatchObject({ data: { status: 'ACTIVE', statusReason: null, revision: 3 } });
+    await change(id, 'suspend', randomUUID(), { reason: 'second' }).expect(200);
+    const suspended = await change(id, 'unsuspend', key).expect(200);
+    expect(suspended.body).toMatchObject({
+      data: { status: 'SUSPENDED', statusReason: 'second', revision: 4 },
+    });
+    await expectState(id, 'SUSPENDED', 3);
+  });
+
+  it('rejects a changed reason or deadline but allows an intentional new suspension', async () => {
+    const id = await createTarget();
+    const key = randomUUID();
+    const suspendedUntil = '2099-12-01T00:00:00Z';
+    await change(id, 'suspend', key, { reason: 'first', suspendedUntil }).expect(200);
+    await change(id, 'suspend', key, { suspendedUntil, reason: 'first' }).expect(200);
+    await change(id, 'suspend', key, { reason: 'second', suspendedUntil }).expect(409);
+    await change(id, 'suspend', key, { reason: 'first' }).expect(409);
+    await expectState(id, 'SUSPENDED', 1);
+    const edited = await change(id, 'suspend', randomUUID(), { reason: 'second' }).expect(200);
+    expect(edited.body).toMatchObject({ data: { statusReason: 'second', suspendedUntil: null } });
+    await expectState(id, 'SUSPENDED', 2);
+  });
+
+  it('leaves disabled accounts unchanged and rolls back both failed claims', async () => {
+    const id = await createTarget('DISABLED');
+    const key = randomUUID();
+    await change(id, 'suspend', key).expect(409);
+    await change(id, 'unsuspend', key).expect(409);
+    await expectState(id, 'DISABLED', 0);
+    expect(await claims(key)).toEqual([]);
+    await change(await createTarget(), 'suspend', key).expect(200);
+  });
+
+  it('records an active unsuspend as a no-op and rejects unrecognized fields', async () => {
+    const id = await createTarget();
+    const key = randomUUID();
+    await request(httpServer).post(`/api/v1/admin/users/${id}/unsuspend`)
+      .set('Authorization', BEARER).expect(428);
+    await change(id, 'unsuspend', key, { reason: 'unexpected' }).expect(422);
+    await change(id, 'unsuspend', key).expect(200);
+    await expectState(id, 'ACTIVE', 0);
+    await change(id, 'suspend', randomUUID()).expect(200);
+    await change(id, 'unsuspend', key).expect(200);
+    await expectState(id, 'SUSPENDED', 1);
+  });
+
+  it('checks the current role on replay', async () => {
+    const id = await createTarget();
+    const key = randomUUID();
+    await change(id, 'suspend', key).expect(200);
+    await change(id, 'suspend', key, {}, 'Bearer editor-only').expect(403);
+    await expectState(id, 'SUSPENDED', 1);
+  });
+
+  it('accepts only one concurrent payload per key', async () => {
+    const id = await createTarget();
+    const key = randomUUID();
+    const results = await Promise.all([
+      change(id, 'suspend', key, { reason: 'first' }),
+      change(id, 'suspend', key, { reason: 'second' }),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    await expectState(id, 'SUSPENDED', 1);
   });
 });
