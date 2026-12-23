@@ -8,6 +8,29 @@ const booleanFromString = z.preprocess(
   z.boolean(),
 );
 
+function validRedisUrl(value: string): boolean {
+  // Existing local environments use an empty string to disable Redis.
+  if (value === '') return true;
+  if (!/^rediss?:\/\//.test(value) || /[\s\\#]/.test(value)) return false;
+
+  try {
+    const url = new URL(value);
+    if (!url.hostname || url.port === '0') return false;
+    if (!/^(?:\/[0-9]*)?$/.test(url.pathname)) return false;
+    // Reject malformed percent escapes without logging the credentials.
+    decodeURIComponent(url.username);
+    decodeURIComponent(url.password);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseProxyHops(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  return /^[0-9]+$/.test(value) ? Number(value) : value;
+}
+
 export const envSchema = z.object({
   NODE_ENV: z
     .enum(['development', 'test', 'production'])
@@ -37,10 +60,7 @@ export const envSchema = z.object({
     .default(''),
 
   TRUST_PROXY: z
-    .coerce
-    .number()
-    .int()
-    .min(0)
+    .preprocess(parseProxyHops, z.number().int().min(0))
     .default(1),
 
   SWAGGER_ENABLED: booleanFromString
@@ -95,10 +115,15 @@ export const envSchema = z.object({
     .string()
     .min(1),
 
-  // Deferred infrastructure
+  REDIS_REQUIRED: z
+    .union([z.boolean(), z.enum(['true', 'false']).transform((value) => value === 'true')])
+    .default(false),
+
   REDIS_URL: z
     .string()
-    .optional()
+    .refine(validRedisUrl, {
+      message: 'Expected a redis:// or rediss:// URL with a host and optional database index.',
+    })
     .default(''),
 
   REDIS_KEY_PREFIX: z
@@ -225,6 +250,14 @@ export const envSchema = z.object({
     .string()
     .default('info'),
 }).superRefine((env, ctx) => {
+  if (env.REDIS_REQUIRED && !env.REDIS_URL) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['REDIS_URL'],
+      message: 'REDIS_URL is required when REDIS_REQUIRED is true.',
+    });
+  }
+
   if (
     env.PARTITION_MIN_HORIZON_MONTHS >=
     env.PARTITION_MAINTENANCE_MONTHS_AHEAD

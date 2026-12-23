@@ -23,11 +23,18 @@ not add an entry. Reading feedback categories does not spend the posting quota.
 
 ## Deployment
 
-- Set `REDIS_URL` to enable the guard. If unset, the current deployment allows
-  requests without distributed limits and readiness reports Redis as disabled.
+- Set `REDIS_URL` to enable distributed limits. Use a `redis://` or `rediss://`
+  URL with a host and an optional numeric database path. Encode credentials
+  as URL components. Whitespace-only values are invalid.
+- The API and worker share a schema. By default `REDIS_REQUIRED=false` allows
+  a missing or empty URL, disabling the guard and reporting Redis as disabled.
+  After verifying connectivity, set `REDIS_REQUIRED=true` on the API task to
+  reject a missing or empty URL at startup. Set the worker flag independently.
+  This flag checks configuration only. Readiness checks connectivity.
 - A configured but unreachable Redis returns HTTP 503 on limited routes and
   readiness. Health liveness is independent of Redis.
-- Check `TRUST_PROXY` against the actual ingress path before rollout. Public
+- Set `TRUST_PROXY` to a nonnegative decimal hop count. The default stays 1.
+  Verify the ingress path before rollout. Use 0 for a direct connection. Public
   limits use Express's resolved client IP. Preview grants currently have no
   verified device identity. Keep edge controls in place for cache hits.
 - Review 429 rates and legitimate traffic before changing these defaults.
