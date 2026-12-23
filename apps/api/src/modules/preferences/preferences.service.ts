@@ -273,41 +273,44 @@ export class PreferencesService {
     executor: Queryable,
     userId: string,
   ): Promise<PreferencesDto> {
-    const [genreIds, themeIds, moodIds, user] = await Promise.all([
-      this.readTaxonomy(executor, userId, 'genre'),
-      this.readTaxonomy(executor, userId, 'theme'),
-      this.readTaxonomy(executor, userId, 'mood'),
-      executor.query<{ preferences_configured_at: Date | null }>(
-        `SELECT preferences_configured_at FROM app_database.users WHERE id = $1`,
-        [userId],
-      ),
-    ]);
-
-    const configuredAt = user.rows[0]?.preferences_configured_at ?? null;
-    return {
-      genreIds,
-      themeIds,
-      moodIds,
-      configuredAt: configuredAt ? configuredAt.toISOString() : null,
-    };
-  }
-
-  private async readTaxonomy(
-    executor: Queryable,
-    userId: string,
-    kind: TaxonomyKind,
-  ): Promise<string[]> {
-    const table = TAXONOMY_TABLES[kind];
-    const result = await executor.query<{ id: string }>(
+    // A write transaction uses one pg client. Read all four values in one statement.
+    const { rows } = await executor.query<{
+      genre_ids: string[];
+      theme_ids: string[];
+      mood_ids: string[];
+      preferences_configured_at: Date | null;
+    }>(
       `
-        SELECT ${table.fk} AS id
-        FROM app_database.${table.link}
-        WHERE user_id = $1
-        ORDER BY preference_rank ASC NULLS LAST, created_at ASC
+        SELECT
+          ARRAY(
+            SELECT genre_id FROM app_database.user_genre_preferences
+            WHERE user_id = u.id
+            ORDER BY preference_rank ASC NULLS LAST, created_at ASC
+          ) AS genre_ids,
+          ARRAY(
+            SELECT theme_id FROM app_database.user_theme_preferences
+            WHERE user_id = u.id
+            ORDER BY preference_rank ASC NULLS LAST, created_at ASC
+          ) AS theme_ids,
+          ARRAY(
+            SELECT mood_id FROM app_database.user_mood_preferences
+            WHERE user_id = u.id
+            ORDER BY preference_rank ASC NULLS LAST, created_at ASC
+          ) AS mood_ids,
+          u.preferences_configured_at
+        FROM app_database.users AS u
+        WHERE u.id = $1
       `,
       [userId],
     );
-    return result.rows.map((row) => row.id);
+
+    const row = rows[0];
+    return {
+      genreIds: row?.genre_ids ?? [],
+      themeIds: row?.theme_ids ?? [],
+      moodIds: row?.mood_ids ?? [],
+      configuredAt: row?.preferences_configured_at?.toISOString() ?? null,
+    };
   }
 
   private async readReaderSettings(

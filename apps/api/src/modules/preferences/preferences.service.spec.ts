@@ -17,6 +17,8 @@ const AUTH = {
 interface Options {
   readerSettingsRow?: Record<string, unknown> | null;
   genreIds?: string[];
+  themeIds?: string[];
+  moodIds?: string[];
   notifications?: { category_code: string; enabled: boolean }[];
   configuredAt?: Date | null;
   existingTaxonomyCount?: number | null;
@@ -40,27 +42,21 @@ function makeHarness(options: Options = {}) {
       return Promise.resolve({ rows: row ? [row] : [], rowCount: row ? 1 : 0 });
     }
     if (head === 'SELECT' && /user_genre_preferences/.test(sql)) {
-      const rows = (options.genreIds ?? []).map((id) => ({ id }));
-      return Promise.resolve({ rows, rowCount: rows.length });
-    }
-    if (
-      head === 'SELECT' &&
-      /(user_theme_preferences|user_mood_preferences)/.test(sql)
-    ) {
-      return Promise.resolve({ rows: [], rowCount: 0 });
+      return Promise.resolve({
+        rows: [
+          {
+            genre_ids: options.genreIds ?? [],
+            theme_ids: options.themeIds ?? [],
+            mood_ids: options.moodIds ?? [],
+            preferences_configured_at: options.configuredAt ?? null,
+          },
+        ],
+        rowCount: 1,
+      });
     }
     if (head === 'SELECT' && /notification_preferences/.test(sql)) {
       const rows = options.notifications ?? [];
       return Promise.resolve({ rows, rowCount: rows.length });
-    }
-    if (
-      head === 'SELECT' &&
-      /preferences_configured_at FROM app_database\.users/.test(sql)
-    ) {
-      return Promise.resolve({
-        rows: [{ preferences_configured_at: options.configuredAt ?? null }],
-        rowCount: 1,
-      });
     }
     return Promise.resolve({ rows: [], rowCount: 0 });
   };
@@ -99,6 +95,25 @@ describe('PreferencesService', () => {
       const result = await service.getPreferences(AUTH);
       expect(result.genreIds).toEqual(['g1', 'g2']);
       expect(result.configuredAt).toBe('2026-02-01T00:00:00.000Z');
+    });
+
+    it('reads back all preferences with one query on the transaction client', async () => {
+      const { service, calls } = makeHarness({
+        genreIds: ['g1'],
+        themeIds: ['t1'],
+        moodIds: ['m1'],
+      });
+      const result = await service.updatePreferences(AUTH, { genreIds: ['g1'] });
+      const reads = calls.filter(
+        ({ sql }) => /^\s*SELECT/i.test(sql) && !/count\(\*\)/i.test(sql),
+      );
+      expect(reads).toHaveLength(1);
+      expect(reads[0].values).toEqual(['u1']);
+      expect(result).toMatchObject({
+        genreIds: ['g1'],
+        themeIds: ['t1'],
+        moodIds: ['m1'],
+      });
     });
 
     it('replaces taxonomy (de-duplicated) and marks configured', async () => {
