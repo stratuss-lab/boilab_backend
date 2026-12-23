@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { AdminFeedbackService } from './admin-feedback.service';
 
 type QueryResultLike = { rows: unknown[]; rowCount: number };
@@ -41,6 +42,7 @@ const DETAIL = {
 
 interface Options {
   current?: string | null;
+  completionFails?: boolean;
 }
 
 function makeHarness(options: Options = {}) {
@@ -58,10 +60,19 @@ function makeHarness(options: Options = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
-      if (/SELECT status FROM app_database\.feedback WHERE id/.test(sql)) {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: options.completionFails ? 0 : 1 });
+      }
+      if (sql.includes('FROM app_database.feedback f')) {
+        return Promise.resolve({ rows: [DETAIL], rowCount: 1 });
+      }
+      if (/SELECT status, book_id FROM app_database\.feedback WHERE id/.test(sql)) {
         const current = options.current ?? null;
         return Promise.resolve({
-          rows: current === null ? [] : [{ status: current }],
+          rows: current === null ? [] : [{ status: current, book_id: DETAIL.book_id }],
           rowCount: current === null ? 0 : 1,
         });
       }
@@ -94,7 +105,9 @@ function makeHarness(options: Options = {}) {
     withTransaction,
   } as unknown as DatabaseService;
 
-  const service = new AdminFeedbackService(database, audit, staffContext);
+  const service = new AdminFeedbackService(
+    database, audit, staffContext, new IdempotencyService(),
+  );
   return { service, auditRecord, historyInserts };
 }
 
@@ -103,14 +116,14 @@ describe('AdminFeedbackService', () => {
     const { service, auditRecord, historyInserts } = makeHarness({
       current: 'SUBMITTED',
     });
-    await service.accept(AUTH, 'f1', { note: 'valid' }, 'req');
+    await service.accept(AUTH, 'f1', { note: 'valid' }, 'test-key', 'req');
     expect(historyInserts.count).toBe(1);
     expect(auditRecord).toHaveBeenCalledTimes(1);
   });
 
   it('resolves accepted feedback', async () => {
     const { service, historyInserts } = makeHarness({ current: 'ACCEPTED' });
-    await service.resolve(AUTH, 'f1', { resolutionNote: 'done' }, 'req');
+    await service.resolve(AUTH, 'f1', { resolutionNote: 'done' }, 'test-key', 'req');
     expect(historyInserts.count).toBe(1);
   });
 
@@ -118,7 +131,7 @@ describe('AdminFeedbackService', () => {
     const { service, auditRecord, historyInserts } = makeHarness({
       current: 'ACCEPTED',
     });
-    await service.accept(AUTH, 'f1', {}, 'req');
+    await service.accept(AUTH, 'f1', {}, 'test-key', 'req');
     expect(historyInserts.count).toBe(0);
     expect(auditRecord).not.toHaveBeenCalled();
   });
@@ -126,15 +139,26 @@ describe('AdminFeedbackService', () => {
   it('rejects an invalid transition with 409', async () => {
     const { service } = makeHarness({ current: 'RESOLVED' });
     await expect(
-      service.accept(AUTH, 'f1', {}, 'req'),
+      service.accept(AUTH, 'f1', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
   it('returns 404 for a missing feedback item', async () => {
     const { service } = makeHarness({ current: null });
     await expect(
-      service.reject(AUTH, 'missing', {}, 'req'),
+      service.reject(AUTH, 'missing', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
+  });
+
+  it('propagates completion failure even for a same-state acknowledgement', async () => {
+    const { service, auditRecord, historyInserts } = makeHarness({
+      current: 'ACCEPTED', completionFails: true,
+    });
+    await expect(service.accept(AUTH, 'f1', {}, 'test-key')).rejects.toThrow(
+      'Failed to complete idempotency record.',
+    );
+    expect(historyInserts.count).toBe(0);
+    expect(auditRecord).not.toHaveBeenCalled();
   });
 
   it('lists feedback with a page envelope', async () => {

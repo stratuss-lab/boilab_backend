@@ -40,13 +40,20 @@ describe('Admin Feedback (e2e)', () => {
   let versionId: string;
   let categoryId: string;
   let feedbackId: string;
+  const bookIds: string[] = [];
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(FAKE_STAFF_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'reviewer-only'
+            ? { ...FAKE_STAFF_AUTH, groups: ['REVIEWER'] }
+            : FAKE_STAFF_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -103,6 +110,7 @@ describe('Admin Feedback (e2e)', () => {
       [`e2e-fb-${SHORT}`, languageId, staffProfileId],
     );
     bookId = book.rows[0].id;
+    bookIds.push(bookId);
 
     const version = await db.query<{ id: string }>(
       `INSERT INTO app_database.book_versions (book_id, version_label) VALUES ($1, 'v1') RETURNING id`,
@@ -116,6 +124,10 @@ describe('Admin Feedback (e2e)', () => {
     );
     categoryId = category.rows[0].id;
 
+    feedbackId = await createFeedback();
+  });
+
+  async function createFeedback(): Promise<string> {
     const feedback = await db.query<{ id: string }>(
       `
         INSERT INTO app_database.feedback
@@ -126,31 +138,33 @@ describe('Admin Feedback (e2e)', () => {
       `,
       [submitterId, bookId, versionId, categoryId],
     );
-    feedbackId = feedback.rows[0].id;
-  });
+    return feedback.rows[0].id;
+  }
 
   afterAll(async () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
         await client.query(
-          'DELETE FROM app_database.feedback_status_history WHERE feedback_id = $1',
-          [feedbackId],
+          `DELETE FROM app_database.idempotency_records
+           WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
         );
-        await client.query('DELETE FROM app_database.feedback WHERE id = $1', [
-          feedbackId,
-        ]);
+        await client.query(
+          `DELETE FROM app_database.feedback_status_history
+           WHERE feedback_id IN (SELECT id FROM app_database.feedback WHERE book_id = $1)`,
+          [bookId],
+        );
+        await client.query('DELETE FROM app_database.feedback WHERE book_id = $1', [bookId]);
         await client.query(
           'DELETE FROM app_database.feedback_categories WHERE id = $1',
           [categoryId],
         );
         await client.query(
-          'DELETE FROM app_database.book_versions WHERE id = $1',
-          [versionId],
+          'DELETE FROM app_database.book_versions WHERE book_id = ANY($1::uuid[])',
+          [bookIds],
         );
-        await client.query('DELETE FROM app_database.books WHERE id = $1', [
-          bookId,
-        ]);
+        await client.query('DELETE FROM app_database.books WHERE id = ANY($1::uuid[])', [bookIds]);
         await client.query(
           'DELETE FROM app_database.languages WHERE id = $1',
           [languageId],
@@ -258,5 +272,128 @@ describe('Admin Feedback (e2e)', () => {
       .set('Authorization', BEARER)
       .send({})
       .expect(428);
+  });
+
+  type Action = 'accept' | 'reject' | 'resolve';
+  type Detail = { id: string; status: string; revision: number; history: unknown[] };
+
+  function moderate(id: string, action: Action, key: string, body: object, bearer = BEARER) {
+    return request(httpServer)
+      .post(`/api/v1/admin/feedback/${id}/${action}`)
+      .set('Authorization', bearer)
+      .set('Idempotency-Key', key)
+      .send(body);
+  }
+
+  async function state(id: string, status: string, changes: number) {
+    const saved = await db.query(
+      `SELECT status, revision,
+         (SELECT count(*)::int FROM app_database.feedback_status_history
+          WHERE feedback_id = f.id AND actor_staff_profile_id = $2) AS history,
+         (SELECT count(*)::int FROM app_database.audit_logs
+          WHERE resource_type = 'feedback' AND resource_id = f.id
+            AND actor_staff_profile_id = $2) AS audits
+       FROM app_database.feedback f WHERE id = $1`,
+      [id, staffProfileId],
+    );
+    expect(saved.rows).toEqual([{ status, revision: 1 + changes, history: changes, audits: changes }]);
+  }
+
+  for (const action of ['accept', 'reject', 'resolve'] as const) {
+    it(`applies five concurrent ${action} requests once and rejects changed input`, async () => {
+      const id = await createFeedback();
+      const key = randomUUID();
+      if (action === 'resolve') {
+        await moderate(id, 'accept', randomUUID(), { note: 'reviewed' }).expect(200);
+      }
+      const field = { accept: 'note', reject: 'reason', resolve: 'resolutionNote' }[action];
+      const status = { accept: 'ACCEPTED', reject: 'REJECTED', resolve: 'RESOLVED' }[action];
+      const body = { [field]: 'editorial note' };
+      const replies = await Promise.all(
+        Array.from({ length: 5 }, () => moderate(id, action, key, body).expect(200)),
+      );
+      for (const reply of replies) {
+        expect((reply.body as Envelope<Detail>).data).toMatchObject({ id, status });
+      }
+      await moderate(id, action, key, { [field]: 'changed' }).expect(409);
+      await moderate(randomUUID(), action, key, body).expect(409);
+      await state(id, status, action === 'resolve' ? 2 : 1);
+      const records = await db.query(
+        `SELECT route, response_status, response_body FROM app_database.idempotency_records
+         WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+        [staffProfileId, key],
+      );
+      expect(records.rows).toEqual([{
+        route: `/api/v1/admin/feedback/:feedbackId/${action}`,
+        response_status: 200, response_body: { resourceId: id },
+      }]);
+    });
+  }
+
+  it('scopes keys per action and returns current status on a late accept retry', async () => {
+    const id = await createFeedback();
+    const key = randomUUID();
+    await moderate(id, 'accept', key, { note: 'ok' }).expect(200);
+    await moderate(id, 'resolve', key, { resolutionNote: 'done' }).expect(200);
+    const replay = await moderate(id, 'accept', key, { note: 'ok' }).expect(200);
+    const detail = (replay.body as Envelope<Detail>).data;
+    expect(detail).toMatchObject({ id, status: 'RESOLVED', revision: 3 });
+    expect(detail.history).toHaveLength(2);
+    await state(id, 'RESOLVED', 2);
+  });
+
+  it('keeps same-state requests as no-ops and binds their new keys', async () => {
+    const id = await createFeedback();
+    const key = randomUUID();
+    await moderate(id, 'accept', randomUUID(), { note: 'first' }).expect(200);
+    await moderate(id, 'accept', key, { note: 'second' }).expect(200);
+    await moderate(id, 'accept', key, { note: 'different' }).expect(409);
+    await state(id, 'ACCEPTED', 1);
+  });
+
+  it('rejects a correction version from another book and releases the key on rollback', async () => {
+    const id = await createFeedback();
+    const key = randomUUID();
+    await moderate(id, 'accept', randomUUID(), {}).expect(200);
+    const other = await db.query<{ id: string }>(
+      `INSERT INTO app_database.books
+         (slug, title, title_normalized, description, source_language_id, reading_language_id)
+       VALUES ($1, 'Other', 'other', 'test', $2, $2) RETURNING id`,
+      ['other-' + SHORT, languageId],
+    );
+    bookIds.push(other.rows[0].id);
+    const wrong = await db.query<{ id: string }>(
+      `INSERT INTO app_database.book_versions (book_id, version_label) VALUES ($1, 'v1') RETURNING id`,
+      [other.rows[0].id],
+    );
+    await moderate(id, 'resolve', key, {
+      resolutionNote: 'fixed', fixedInVersionId: wrong.rows[0].id,
+    }).expect(422);
+    await state(id, 'ACCEPTED', 1);
+    const result = await moderate(id, 'resolve', key, {
+      resolutionNote: 'fixed', fixedInVersionId: versionId,
+    }).expect(200);
+    expect((result.body as Envelope<unknown>).data).toMatchObject({
+      status: 'RESOLVED', fixedInVersionId: versionId,
+    });
+    await state(id, 'RESOLVED', 2);
+  });
+
+  it('allows only one winning action when accept and reject race', async () => {
+    const id = await createFeedback();
+    const [accept, reject] = await Promise.all([
+      moderate(id, 'accept', randomUUID(), { note: 'valid' }),
+      moderate(id, 'reject', randomUUID(), { reason: 'duplicate' }),
+    ]);
+    expect([accept.status, reject.status].sort()).toEqual([200, 409]);
+    await state(id, accept.status === 200 ? 'ACCEPTED' : 'REJECTED', 1);
+  });
+
+  it('checks the current role before replaying a successful request', async () => {
+    const id = await createFeedback();
+    const key = randomUUID();
+    await moderate(id, 'accept', key, {}).expect(200);
+    await moderate(id, 'accept', key, {}, 'Bearer reviewer-only').expect(403);
+    await state(id, 'ACCEPTED', 1);
   });
 });
