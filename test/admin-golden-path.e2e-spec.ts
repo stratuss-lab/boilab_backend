@@ -112,6 +112,10 @@ describe('Admin golden path (e2e)', () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
+        await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
         const run = (sql: string, params: unknown[] = []) =>
           client.query(sql, params);
         if (sectionId) {

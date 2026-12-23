@@ -112,6 +112,10 @@ describe('Admin Book Workflow (e2e)', () => {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
         await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
+        await client.query(
           'DELETE FROM app_database.outbox_events WHERE aggregate_id = $1',
           [bookId],
         );
@@ -159,13 +163,29 @@ describe('Admin Book Workflow (e2e)', () => {
       .expect(409);
   });
 
-  it('publishes with a validated version and emits a BOOK_PUBLISHED event', async () => {
-    const response = await request(httpServer)
-      .post(`/api/v1/admin/books/${bookId}/publish`)
+  const publishKey = randomUUID();
+
+  function publish(id: string, versionId: string) {
+    return request(httpServer)
+      .post(`/api/v1/admin/books/${id}/publish`)
       .set('Authorization', BEARER)
-      .set('Idempotency-Key', randomUUID())
-      .send({ versionId: passVersionId })
-      .expect(200);
+      .set('Idempotency-Key', publishKey)
+      .send({ versionId });
+  }
+
+  it('publishes once with a single history entry, event and audit under concurrent retries', async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => publish(bookId, passVersionId).expect(200)),
+    );
+    const response = responses[0];
+    for (const retry of responses.slice(1)) {
+      expect((retry.body as Envelope<unknown>).data).toEqual((response.body as Envelope<unknown>).data);
+    }
+    const audit = await db.query(
+      `SELECT id FROM app_database.audit_logs WHERE resource_id = $1 AND action = 'BOOK_PUBLISHED'`,
+      [bookId],
+    );
+    expect(audit.rows).toHaveLength(1);
 
     const body = response.body as Envelope<{
       status: string;
@@ -209,6 +229,19 @@ describe('Admin Book Workflow (e2e)', () => {
     expect(
       (response.body as Envelope<{ status: string }>).data.status,
     ).toBe('UNPUBLISHED');
+  });
+
+  it('replays the original acknowledgement without reversing an unpublish', async () => {
+    await publish(bookId, pendingVersionId).expect(409);
+    await publish(randomUUID(), passVersionId).expect(409);
+    const replay = await publish(bookId, passVersionId).expect(200);
+    expect((replay.body as Envelope<unknown>).data).toEqual({
+      bookId, status: 'PUBLISHED', currentVersionId: passVersionId, revision: 2,
+    });
+    const saved = await db.query(
+      'SELECT status, revision FROM app_database.books WHERE id = $1', [bookId],
+    );
+    expect(saved.rows).toEqual([{ status: 'UNPUBLISHED', revision: 3 }]);
   });
 
   it('archives the book', async () => {

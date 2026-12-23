@@ -6,6 +6,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { DatabaseService } from '@app/database/database.service';
 import type { CreateBookDto } from './dto/create-book.dto';
 import type { UpdateBookDto } from './dto/update-book.dto';
@@ -74,21 +75,36 @@ export class AdminBooksService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async createBook(
     auth: AuthUser,
     dto: CreateBookDto,
+    key: string,
     requestId?: string,
   ): Promise<CreateBookResponseDto> {
     const staff = await this.staffContext.resolve(auth);
 
     const title = dto.title.trim().normalize('NFKC');
-    const slug = await this.buildUniqueSlug(title);
 
     try {
       const created = await this.database.withTransaction(
         async (client) => {
+          const claim = await this.idempotency.claimPost(client, {
+            actorType: 'STAFF', actorId: staff.staffProfileId,
+            route: '/api/v1/admin/books', key, payload: dto,
+          }, 201);
+          if (claim.kind === 'replay') {
+            const { id, slug, status, revision } = claim.body;
+            if (typeof id !== 'string' || typeof slug !== 'string' ||
+                status !== 'DRAFT' || typeof revision !== 'number') {
+              throw new Error('Invalid stored book creation result.');
+            }
+            return { id, slug, status, revision };
+          }
+
+          const slug = await this.buildUniqueSlug(client, title);
           const inserted = await client.query<{
             id: string;
             slug: string;
@@ -170,6 +186,9 @@ export class AdminBooksService {
             client,
           );
 
+          await this.idempotency.completePost(client, claim.recordId, 201, {
+            id: book.id, slug: book.slug, status: book.status, revision: book.revision,
+          });
           return book;
         },
       );
@@ -553,9 +572,9 @@ export class AdminBooksService {
     return value.slice(0, 10);
   }
 
-  private async buildUniqueSlug(title: string): Promise<string> {
+  private async buildUniqueSlug(client: PoolClient, title: string): Promise<string> {
     const base = this.slugify(title);
-    const existing = await this.database.query<{ exists: boolean }>(
+    const existing = await client.query<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM app_database.books WHERE slug = $1) AS exists`,
       [base],
     );

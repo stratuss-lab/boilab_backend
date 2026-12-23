@@ -6,6 +6,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { DatabaseService } from '@app/database/database.service';
 import { StorageService } from '@app/storage/storage.service';
 import type { CompleteUploadDto } from './dto/complete-upload.dto';
@@ -61,6 +62,7 @@ export class AdminUploadsService {
     private readonly storage: StorageService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async createUpload(
@@ -171,11 +173,26 @@ export class AdminUploadsService {
     auth: AuthUser,
     uploadId: string,
     dto: CompleteUploadDto,
+    key: string,
     requestId?: string,
   ): Promise<CompleteUploadResponseDto> {
     const staff = await this.staffContext.resolve(auth);
 
     return this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimPost(client, {
+        actorType: 'STAFF', actorId: staff.staffProfileId,
+        route: '/api/v1/admin/uploads/:uploadId/complete', key,
+        payload: { uploadId: uploadId.toLowerCase(), body: dto },
+      }, 202);
+      if (claim.kind === 'replay') {
+        const { uploadId: originalId, jobId, status } = claim.body;
+        if (typeof originalId !== 'string' || originalId.toLowerCase() !== uploadId.toLowerCase() ||
+            typeof jobId !== 'string' || status !== 'PROCESSING') {
+          throw new Error('Invalid stored upload completion result.');
+        }
+        return { uploadId: originalId, jobId, status };
+      }
+
       const current = await this.lockUpload(client, uploadId);
 
       if (!COMPLETABLE_STATUSES.includes(current.status)) {
@@ -233,7 +250,9 @@ export class AdminUploadsService {
         client,
       );
 
-      return { uploadId, jobId, status: 'PROCESSING' };
+      const result = { uploadId, jobId, status: 'PROCESSING' };
+      await this.idempotency.completePost(client, claim.recordId, 202, result);
+      return result;
     });
   }
 

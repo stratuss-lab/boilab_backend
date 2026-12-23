@@ -15,6 +15,8 @@ import {
   ApiCreatedResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiConflictResponse,
+  ApiHeader,
   ApiTags,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
@@ -54,13 +56,16 @@ export class AdminBooksController {
   @Idempotent()
   @Post()
   @ApiOperation({ summary: 'Create a DRAFT book' })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: '8-128 characters. Reuse for retries within 24 hours.' })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiCreatedResponse({ type: CreateBookResponseDto })
   create(
     @CurrentUser() auth: AuthUser,
     @Req() request: RequestWithId,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CreateBookDto,
   ) {
-    return this.service.createBook(auth, dto, request.requestId);
+    return this.service.createBook(auth, dto, key, request.requestId);
   }
 
   @Get(':bookId')

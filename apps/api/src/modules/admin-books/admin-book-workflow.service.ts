@@ -5,6 +5,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { DatabaseService } from '@app/database/database.service';
 import { OutboxService } from '@app/domain-events/outbox.service';
 import type {
@@ -33,17 +34,34 @@ export class AdminBookWorkflowService {
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
     private readonly outbox: OutboxService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async publish(
     auth: AuthUser,
     bookId: string,
     dto: PublishBookDto,
+    key: string,
     requestId?: string,
   ): Promise<WorkflowResponseDto> {
     const staff = await this.staffContext.resolve(auth);
 
     return this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimPost(client, {
+        actorType: 'STAFF', actorId: staff.staffProfileId,
+        route: '/api/v1/admin/books/:bookId/publish', key,
+        payload: { bookId: bookId.toLowerCase(), body: dto },
+      }, 200);
+      if (claim.kind === 'replay') {
+        const { bookId: originalId, status, currentVersionId, revision } = claim.body;
+        if (typeof originalId !== 'string' || originalId.toLowerCase() !== bookId.toLowerCase() ||
+            status !== 'PUBLISHED' || typeof currentVersionId !== 'string' ||
+            typeof revision !== 'number') {
+          throw new Error('Invalid stored book publish result.');
+        }
+        return { bookId: originalId, status, currentVersionId, revision };
+      }
+
       const book = await this.lockBook(client, bookId);
 
       if (book.status === 'ARCHIVED') {
@@ -148,12 +166,14 @@ export class AdminBookWorkflowService {
         client,
       );
 
-      return {
+      const result = {
         bookId,
         status: 'PUBLISHED',
         currentVersionId: updated.rows[0].current_version_id,
         revision: updated.rows[0].revision,
       };
+      await this.idempotency.completePost(client, claim.recordId, 200, result);
+      return result;
     });
   }
 

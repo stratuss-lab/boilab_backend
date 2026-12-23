@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { PoolClient } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
@@ -48,6 +49,18 @@ function makeHarness(options: HarnessOptions = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
+      if (/SELECT EXISTS/.test(sql)) {
+        return Promise.resolve({
+          rows: [{ exists: options.slugExists ?? false }],
+          rowCount: 1,
+        });
+      }
       if (/INSERT INTO app_database\.books \(/.test(sql)) {
         if (options.insertError) {
           return Promise.reject(
@@ -74,13 +87,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const client = { query: clientQuery } as unknown as PoolClient;
 
   const poolQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
-    (sql: string) => {
-      if (/SELECT EXISTS/.test(sql)) {
-        return Promise.resolve({
-          rows: [{ exists: options.slugExists ?? false }],
-          rowCount: 1,
-        });
-      }
+    () => {
       return Promise.resolve({ rows: [], rowCount: 0 });
     },
   );
@@ -94,14 +101,14 @@ function makeHarness(options: HarnessOptions = {}) {
     withTransaction,
   } as unknown as DatabaseService;
 
-  const service = new AdminBooksService(database, audit, staffContext);
+  const service = new AdminBooksService(database, audit, staffContext, new IdempotencyService());
   return { service, auditRecord };
 }
 
 describe('AdminBooksService', () => {
   it('creates a DRAFT book and records an audit entry', async () => {
     const { service, auditRecord } = makeHarness();
-    const result = await service.createBook(AUTH, CREATE_DTO, 'req');
+    const result = await service.createBook(AUTH, CREATE_DTO, 'test-key', 'req');
     expect(result).toEqual({
       id: 'b1',
       slug: 'the-wendigo',
@@ -114,7 +121,7 @@ describe('AdminBooksService', () => {
   it('maps a foreign-key violation to 422', async () => {
     const { service } = makeHarness({ insertError: { code: '23503' } });
     await expect(
-      service.createBook(AUTH, CREATE_DTO, 'req'),
+      service.createBook(AUTH, CREATE_DTO, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
 

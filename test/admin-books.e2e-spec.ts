@@ -101,6 +101,10 @@ describe('Admin Books (e2e)', () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
+        await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
         for (const table of [
           'book_authors',
           'book_translators',
@@ -270,5 +274,47 @@ describe('Admin Books (e2e)', () => {
         authorIds: [authorId],
       })
       .expect(428);
+  });
+
+  function createDraft(key: string, title: string, author = authorId) {
+    return request(httpServer)
+      .post('/api/v1/admin/books')
+      .set('Authorization', BEARER)
+      .set('Idempotency-Key', key)
+      .send({
+        title, description: 'Retry fixture', authorIds: [author],
+        sourceLanguageId: languageId, readingLanguageId: languageId,
+      });
+  }
+
+  it('creates one book and one audit entry for five concurrent retries', async () => {
+    const key = randomUUID();
+    const title = 'Concurrency ' + key;
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => createDraft(key, title).expect(201)),
+    );
+    const results = responses.map((res) => (res.body as Envelope<{ id: string }>).data);
+    for (const result of results) expect(result).toEqual(results[0]);
+    await createDraft(key, title + ' changed').expect(409);
+    const saved = await db.query(
+      `SELECT b.id, count(a.id)::int AS audits
+       FROM app_database.books b
+       LEFT JOIN app_database.audit_logs a ON a.resource_id = b.id AND a.action = 'BOOK_CREATED'
+       WHERE b.created_by_staff_id = $1 AND b.title = $2 GROUP BY b.id`,
+      [staffProfileId, title],
+    );
+    expect(saved.rows).toEqual([{ id: results[0].id, audits: 1 }]);
+  });
+
+  it('rolls back both the draft and key on an invalid author', async () => {
+    const key = randomUUID();
+    const title = 'Rollback ' + key;
+    await createDraft(key, title, randomUUID()).expect(422);
+    const result = await db.query(
+      `SELECT id FROM app_database.books WHERE created_by_staff_id = $1 AND title = $2`,
+      [staffProfileId, title],
+    );
+    expect(result.rows).toHaveLength(0);
+    await createDraft(key, title).expect(201);
   });
 });

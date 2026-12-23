@@ -1,13 +1,14 @@
 import {
   Body,
   Controller,
+  Headers,
   HttpCode,
   Param,
   ParseUUIDPipe,
   Post,
   Req,
 } from '@nestjs/common';
-import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiOkResponse, ApiOperation, ApiConflictResponse, ApiHeader, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
@@ -34,14 +35,17 @@ export class AdminBookWorkflowController {
   @HttpCode(200)
   @Post('publish')
   @ApiOperation({ summary: 'Publish a book (requires a validated version)' })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: '8-128 characters. Reuse for retries within 24 hours.' })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiOkResponse({ type: WorkflowResponseDto })
   publish(
     @CurrentUser() auth: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: PublishBookDto,
     @Req() request: RequestWithId,
   ) {
-    return this.service.publish(auth, bookId, dto, request.requestId);
+    return this.service.publish(auth, bookId, dto, key, request.requestId);
   }
 
   @HttpCode(200)

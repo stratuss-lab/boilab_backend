@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ConflictException, Injectable, UnprocessableEntityException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 
-interface CreateRequest {
+interface PostRequest {
   actorType: 'USER' | 'STAFF' | 'SERVICE';
   actorId: string;
   route: string;
@@ -13,6 +13,11 @@ interface CreateRequest {
 type Claim =
   | { kind: 'new'; recordId: string }
   | { kind: 'replay'; resourceId: string };
+
+type PostStatus = 200 | 201 | 202;
+type PostClaim =
+  | { kind: 'new'; recordId: string }
+  | { kind: 'replay'; body: Record<string, unknown> };
 
 // Sort JSON object keys at every level. Array order and string contents are significant.
 function requestHash(payload: object): string {
@@ -34,9 +39,28 @@ export class IdempotencyService {
     return normalized;
   }
 
-  // Call inside the same transaction as the write and completeCreate().
+  // The reader flow stores an ID and reloads the owned feedback on a retry.
+  async claimCreate(client: PoolClient, request: PostRequest): Promise<Claim> {
+    const claim = await this.claimPost(client, request, 201);
+    if (claim.kind === 'new') return claim;
+    const { resourceId } = claim.body;
+    if (typeof resourceId !== 'string' || !resourceId) {
+      throw new ConflictException('No completed resource is available for this Idempotency-Key.');
+    }
+    return { kind: 'replay', resourceId };
+  }
+
+  async completeCreate(client: PoolClient, recordId: string, resourceId: string): Promise<void> {
+    await this.completePost(client, recordId, 201, { resourceId });
+  }
+
+  // Claim, business writes and completion must all use the same transaction.
   // The unique index arbitrates concurrent claims, including expired-key reuse.
-  async claimCreate(client: PoolClient, request: CreateRequest): Promise<Claim> {
+  async claimPost(
+    client: PoolClient,
+    request: PostRequest,
+    expectedStatus: PostStatus,
+  ): Promise<PostClaim> {
     const scope = [
       request.actorType, request.actorId, request.route, this.validateKey(request.key),
     ];
@@ -62,10 +86,11 @@ export class IdempotencyService {
     const result = await client.query<{
       request_hash: string;
       status: string;
-      resource_id: string | null;
+      response_status: number | null;
+      response_body: Record<string, unknown> | null;
     }>(
       `
-        SELECT request_hash, status, response_body->>'resourceId' AS resource_id
+        SELECT request_hash, status, response_status, response_body
         FROM app_database.idempotency_records
         WHERE actor_type = $1 AND actor_id = $2 AND method = 'POST'
           AND route = $3 AND idempotency_key = $4
@@ -77,24 +102,30 @@ export class IdempotencyService {
     if (record && record.request_hash !== hash) {
       throw new ConflictException('Idempotency-Key already used for a different request.');
     }
-    if (record?.status !== 'COMPLETED' || !record.resource_id) {
+    if (record?.status !== 'COMPLETED' || record.response_status !== expectedStatus ||
+        !record.response_body || typeof record.response_body !== 'object' ||
+        Array.isArray(record.response_body)) {
       throw new ConflictException('No completed result is available for this Idempotency-Key.');
     }
-    return { kind: 'replay', resourceId: record.resource_id };
+    return { kind: 'replay', body: record.response_body };
   }
 
-  // Store only the ID. The caller must reload the resource with its ownership check.
-  async completeCreate(client: PoolClient, recordId: string, resourceId: string): Promise<void> {
+  // Pass only the allowlisted acknowledgement fields, never request bodies or signed URLs.
+  async completePost(
+    client: PoolClient,
+    recordId: string,
+    status: PostStatus,
+    body: Record<string, unknown>,
+  ): Promise<void> {
     const result = await client.query(
       `
         UPDATE app_database.idempotency_records
-        SET status = 'COMPLETED', response_status = 201,
-            response_body = jsonb_build_object('resourceId', $2::text),
+        SET status = 'COMPLETED', response_status = $2, response_body = $3::jsonb,
             completed_at = statement_timestamp(),
             expires_at = statement_timestamp() + interval '24 hours'
         WHERE id = $1 AND status = 'IN_PROGRESS'
       `,
-      [recordId, resourceId],
+      [recordId, status, JSON.stringify(body)],
     );
     if (result.rowCount !== 1) throw new Error('Failed to complete idempotency record.');
   }
