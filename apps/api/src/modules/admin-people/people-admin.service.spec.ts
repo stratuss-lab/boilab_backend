@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { PeopleAdminService } from './people-admin.service';
 
 type QueryResultLike = { rows: unknown[]; rowCount: number };
@@ -36,8 +37,10 @@ const ROW = {
 interface HarnessOptions {
   slugExists?: boolean;
   current?: { name: string; sort_name: string | null; revision: number } | null;
+  completionFails?: boolean;
   insertError?: { code: string };
-  updateEmpty?: boolean;
+  archived?: boolean;
+  missing?: boolean;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -54,6 +57,22 @@ function makeHarness(options: HarnessOptions = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: options.completionFails ? 0 : 1 });
+      }
+      if (/SELECT EXISTS/.test(sql)) {
+        return Promise.resolve({
+          rows: [{ exists: options.slugExists ?? false }],
+          rowCount: 1,
+        });
+      }
+      if (sql.includes('SELECT id, name') && sql.includes('FOR UPDATE')) {
+        const rows = options.missing ? [] : [{ ...ROW, is_active: !options.archived }];
+        return Promise.resolve({ rows, rowCount: rows.length });
+      }
       if (/INSERT INTO app_database\./.test(sql)) {
         if (options.insertError) {
           return Promise.reject(
@@ -70,9 +89,6 @@ function makeHarness(options: HarnessOptions = {}) {
         });
       }
       if (/UPDATE app_database\./.test(sql)) {
-        if (options.updateEmpty) {
-          return Promise.resolve({ rows: [], rowCount: 0 });
-        }
         return Promise.resolve({
           rows: [{ ...ROW, revision: 2 }],
           rowCount: 1,
@@ -84,15 +100,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const client = { query: clientQuery } as unknown as PoolClient;
 
   const poolQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
-    (sql: string) => {
-      if (/SELECT EXISTS/.test(sql)) {
-        return Promise.resolve({
-          rows: [{ exists: options.slugExists ?? false }],
-          rowCount: 1,
-        });
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 });
-    },
+    () => Promise.resolve({ rows: [], rowCount: 0 }),
   );
 
   const withTransaction = jest.fn(
@@ -104,7 +112,9 @@ function makeHarness(options: HarnessOptions = {}) {
     withTransaction,
   } as unknown as DatabaseService;
 
-  const service = new PeopleAdminService(database, audit, staffContext);
+  const service = new PeopleAdminService(
+    database, audit, staffContext, new IdempotencyService(),
+  );
   return { service, auditRecord };
 }
 
@@ -115,6 +125,7 @@ describe('PeopleAdminService', () => {
       'AUTHOR',
       AUTH,
       { name: 'Algernon Blackwood' },
+      'create-key',
       'req',
     );
     expect(result).toMatchObject({
@@ -128,7 +139,7 @@ describe('PeopleAdminService', () => {
   it('maps a unique violation to 409', async () => {
     const { service } = makeHarness({ insertError: { code: '23505' } });
     await expect(
-      service.create('TRANSLATOR', AUTH, { name: 'Dup' }, 'req'),
+      service.create('TRANSLATOR', AUTH, { name: 'Dup' }, 'retry-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
@@ -172,22 +183,29 @@ describe('PeopleAdminService', () => {
 
   it('archives a person and records an audit entry', async () => {
     const { service, auditRecord } = makeHarness();
-    const result = await service.archive('AUTHOR', AUTH, 'a1', 'req');
+    const result = await service.archive('AUTHOR', AUTH, 'a1', 'retry-key', 'req');
     expect(result.revision).toBe(2);
     expect(auditRecord).toHaveBeenCalledTimes(1);
   });
 
   it('restores a person and records an audit entry', async () => {
-    const { service, auditRecord } = makeHarness();
-    const result = await service.restore('TRANSLATOR', AUTH, 'a1', 'req');
+    const { service, auditRecord } = makeHarness({ archived: true });
+    const result = await service.restore('TRANSLATOR', AUTH, 'a1', 'retry-key', 'req');
     expect(result.revision).toBe(2);
     expect(auditRecord).toHaveBeenCalledTimes(1);
   });
 
   it('returns 404 when archiving a missing person', async () => {
-    const { service } = makeHarness({ updateEmpty: true });
+    const { service } = makeHarness({ missing: true });
     await expect(
-      service.archive('AUTHOR', AUTH, 'missing', 'req'),
+      service.archive('AUTHOR', AUTH, 'missing', 'retry-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
+  });
+
+  it('propagates a failed completion so the creation transaction rolls back', async () => {
+    const { service } = makeHarness({ completionFails: true });
+    await expect(
+      service.create('AUTHOR', AUTH, { name: 'Retry' }, 'retry-key'),
+    ).rejects.toThrow('Failed to complete idempotency record');
   });
 });

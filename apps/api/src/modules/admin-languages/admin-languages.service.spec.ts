@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { AdminLanguagesService } from './admin-languages.service';
 
 type QueryResultLike = { rows: unknown[]; rowCount: number };
@@ -34,6 +35,7 @@ const ROW = {
 
 interface Options {
   current?: { revision: number } | null;
+  completionFails?: boolean;
   insertError?: { code: string };
 }
 
@@ -50,6 +52,12 @@ function makeHarness(options: Options = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: options.completionFails ? 0 : 1 });
+      }
       if (/INSERT INTO app_database\.languages/.test(sql)) {
         if (options.insertError) {
           return Promise.reject(
@@ -88,7 +96,9 @@ function makeHarness(options: Options = {}) {
     withTransaction,
   } as unknown as DatabaseService;
 
-  const service = new AdminLanguagesService(database, audit, staffContext);
+  const service = new AdminLanguagesService(
+    database, audit, staffContext, new IdempotencyService(),
+  );
   return { service, auditRecord };
 }
 
@@ -98,6 +108,7 @@ describe('AdminLanguagesService', () => {
     const result = await service.create(
       AUTH,
       { code: 'bn', name: 'Bengali' },
+      'create-key',
       'req',
     );
     expect(result).toMatchObject({ id: 'l1', code: 'bn', revision: 1 });
@@ -107,7 +118,7 @@ describe('AdminLanguagesService', () => {
   it('maps a duplicate code to 409', async () => {
     const { service } = makeHarness({ insertError: { code: '23505' } });
     await expect(
-      service.create(AUTH, { code: 'bn', name: 'Dup' }, 'req'),
+      service.create(AUTH, { code: 'bn', name: 'Dup' }, 'retry-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
@@ -135,5 +146,12 @@ describe('AdminLanguagesService', () => {
     await expect(
       service.update(AUTH, 'missing', { name: 'x' }, '"1"', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
+  });
+
+  it('propagates a failed completion so the creation transaction rolls back', async () => {
+    const { service } = makeHarness({ completionFails: true });
+    await expect(
+      service.create(AUTH, { code: 'bn', name: 'Retry' }, 'retry-key'),
+    ).rejects.toThrow('Failed to complete idempotency record');
   });
 });
