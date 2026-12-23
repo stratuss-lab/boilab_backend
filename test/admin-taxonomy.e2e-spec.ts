@@ -51,7 +51,11 @@ describe('Admin Taxonomy (e2e)', () => {
       imports: [AppModule],
     })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(FAKE_STAFF_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'reviewer-only' ? { ...FAKE_STAFF_AUTH, groups: ['REVIEWER'] } : FAKE_STAFF_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -90,6 +94,10 @@ describe('Admin Taxonomy (e2e)', () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
+        await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
         await client.query(
           'DELETE FROM app_database.audit_logs WHERE actor_staff_profile_id = $1',
           [staffProfileId],
@@ -241,5 +249,113 @@ describe('Admin Taxonomy (e2e)', () => {
       .set('Authorization', BEARER)
       .send({ name: `E2E ${SHORT} NoKey` })
       .expect(428);
+  });
+
+  function post(path: string, key: string, body: object = {}, bearer = BEARER) {
+    return request(httpServer)
+      .post(`/api/v1/admin/${path}`)
+      .set('Authorization', bearer)
+      .set('Idempotency-Key', key)
+      .send(body);
+  }
+
+  async function claims(key: string) {
+    const result = await db.query(
+      `SELECT route, response_body, response_status FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, key],
+    );
+    return result.rows;
+  }
+
+  async function expectAudits(id: string, count: number) {
+    const result = await db.query(
+      `SELECT count(*)::int AS total FROM app_database.audit_logs
+       WHERE actor_staff_profile_id = $1 AND resource_id = $2`,
+      [staffProfileId, id],
+    );
+    expect(result.rows).toEqual([{ total: count }]);
+  }
+
+  const collections = ['genres', 'themes', 'moods'] as const;
+  for (const kind of collections) {
+    it(`creates one ${kind} record for concurrent retries and checks the caller on replay`, async () => {
+      const key = randomUUID();
+      const name = `E2E ${SHORT} ${kind} Retry`;
+      const body = { name, description: 'first' };
+      const replies = await Promise.all(
+        Array.from({ length: 5 }, () => post(kind, key, body).expect(201)),
+      );
+      const { id } = (replies[0].body as Envelope<TaxItem>).data;
+      for (const reply of replies) {
+        expect(reply.body).toMatchObject({ data: { id, name, revision: 1 } });
+      }
+      await post(kind, key, { description: 'first', name }).expect(201);
+      await post(kind, key, { name, description: 'second' }).expect(409);
+      await post(kind, key, body, 'Bearer reviewer-only').expect(403);
+      const saved = await db.query(`SELECT id FROM app_database.${kind} WHERE name = $1`, [name]);
+      expect(saved.rows).toEqual([{ id }]);
+      expect(await claims(key)).toEqual([{
+        route: `/api/v1/admin/${kind}`, response_status: 201, response_body: { resourceId: id },
+      }]);
+      await expectAudits(id, 1);
+    });
+
+    it(`serializes ${kind} archive and restore without reversing a newer decision`, async () => {
+      const key = randomUUID();
+      const body = { name: `E2E ${SHORT} ${kind} States` };
+      const created = await post(kind, key, body).expect(201);
+      const { id } = (created.body as Envelope<TaxItem>).data;
+      const archive = `${kind}/${id}/archive`;
+      const restore = `${kind}/${id}/restore`;
+      const noop = randomUUID();
+      await post(restore, noop).expect(200);
+      await post(archive, key, { extra: true }).expect(422);
+      const archived = await Promise.all(
+        Array.from({ length: 5 }, () => post(archive, key).expect(200)),
+      );
+      const { archivedAt } = (archived[0].body as Envelope<TaxItem>).data;
+      expect(archivedAt).not.toBeNull();
+      const unchanged = await post(archive, randomUUID()).expect(200);
+      expect(unchanged.body).toMatchObject({ data: { archivedAt, revision: 2 } });
+      const late = await post(restore, noop).expect(200);
+      expect(late.body).toMatchObject({ data: { isActive: false, revision: 2 } });
+      await post(`${kind}/${randomUUID()}/archive`, key).expect(409);
+      const retry = await post(kind, key, body).expect(201);
+      expect(retry.body).toMatchObject({ data: { id, isActive: false, revision: 2 } });
+      await Promise.all(Array.from({ length: 5 }, () => post(restore, key).expect(200)));
+      const active = await post(`${kind}/${id.toUpperCase()}/archive`, key).expect(200);
+      expect(active.body).toMatchObject({ data: { isActive: true, archivedAt: null, revision: 3 } });
+      await post(archive, randomUUID()).expect(200);
+      const current = await post(restore, key).expect(200);
+      expect(current.body).toMatchObject({ data: { isActive: false, revision: 4 } });
+      await expectAudits(id, 4);
+      expect(await claims(key)).toHaveLength(3);
+    });
+  }
+
+  it('scopes a shared create key to each collection and releases failed archive claims', async () => {
+    const key = randomUUID();
+    const ids = new Set<string>();
+    for (const kind of collections) {
+      const reply = await post(kind, key, { name: `E2E ${SHORT} ${kind} Scope` }).expect(201);
+      const { id } = (reply.body as Envelope<TaxItem>).data;
+      ids.add(id);
+      const retryKey = randomUUID();
+      await post(`${kind}/${randomUUID()}/archive`, retryKey).expect(404);
+      expect(await claims(retryKey)).toEqual([]);
+      await post(`${kind}/${id}/archive`, retryKey).expect(200);
+      await expectAudits(id, 2);
+    }
+    expect(ids.size).toBe(collections.length);
+  });
+
+  it('accepts one of two concurrent create payloads with the same key', async () => {
+    const key = randomUUID();
+    const replies = await Promise.all(['One', 'Two'].map((suffix) =>
+      post(collections[0], key, { name: `E2E ${SHORT} Race ${suffix}` }),
+    ));
+    expect(replies.map((reply) => reply.status).sort()).toEqual([201, 409]);
+    expect(await claims(key)).toHaveLength(1);
   });
 });

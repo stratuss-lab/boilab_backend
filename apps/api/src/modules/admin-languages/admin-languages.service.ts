@@ -1,11 +1,12 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { ListLanguagesQueryDto } from './dto/list-languages-query.dto';
 import type { CreateLanguageDto } from './dto/create-language.dto';
 import type { UpdateLanguageDto } from './dto/update-language.dto';
@@ -39,6 +40,7 @@ export class AdminLanguagesService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async list(query: ListLanguagesQueryDto): Promise<LanguageListResponseDto> {
@@ -100,6 +102,7 @@ export class AdminLanguagesService {
   async create(
     auth: AuthUser,
     dto: CreateLanguageDto,
+    key: string,
     requestId?: string,
   ): Promise<LanguageItemDto> {
     const staff = await this.staffContext.resolve(auth);
@@ -108,6 +111,18 @@ export class AdminLanguagesService {
 
     try {
       const created = await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimCreate(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: '/api/v1/admin/languages',
+          key,
+          payload: dto,
+        });
+        if (claim.kind === 'replay') {
+          const existing = await this.fetch(claim.resourceId, client);
+          if (!existing) throw this.notFound();
+          return existing;
+        }
         const inserted = await client.query<LanguageRow>(
           `
             INSERT INTO app_database.languages
@@ -130,6 +145,7 @@ export class AdminLanguagesService {
           },
           client,
         );
+        await this.idempotency.completeCreate(client, claim.recordId, row.id);
         return row;
       });
       return this.toItem(created);
@@ -213,11 +229,11 @@ export class AdminLanguagesService {
     }
   }
 
-  private async fetch(id: string): Promise<LanguageRow | null> {
-    const result = await this.database.query<LanguageRow>(
-      `SELECT ${COLUMNS} FROM app_database.languages WHERE id = $1`,
-      [id],
-    );
+  private async fetch(id: string, client?: PoolClient): Promise<LanguageRow | null> {
+    const sql = `SELECT ${COLUMNS} FROM app_database.languages WHERE id = $1`;
+    const result = client
+      ? await client.query<LanguageRow>(sql, [id])
+      : await this.database.query<LanguageRow>(sql, [id]);
     return result.rows[0] ?? null;
   }
 

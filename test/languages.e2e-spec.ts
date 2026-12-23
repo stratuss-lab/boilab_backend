@@ -49,7 +49,11 @@ describe('Languages (e2e)', () => {
       imports: [AppModule],
     })
       .overrideProvider(CognitoTokenVerifierService)
-      .useValue({ verify: () => Promise.resolve(FAKE_STAFF_AUTH) })
+      .useValue({
+        verify: (token: string) => Promise.resolve(
+          token === 'reviewer-only' ? { ...FAKE_STAFF_AUTH, groups: ['REVIEWER'] } : FAKE_STAFF_AUTH,
+        ),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -88,6 +92,10 @@ describe('Languages (e2e)', () => {
     if (db && staffProfileId) {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
+        await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
         await client.query(
           'DELETE FROM app_database.languages WHERE lower(code) LIKE lower($1)',
           [`qa${SHORT}%`],
@@ -193,5 +201,81 @@ describe('Languages (e2e)', () => {
       .get(`/api/v1/admin/languages/${randomUUID()}`)
       .set('Authorization', BEARER)
       .expect(404);
+  });
+
+  function post(path: string, key: string, body: object = {}, bearer = BEARER) {
+    return request(httpServer)
+      .post(`/api/v1/admin/${path}`)
+      .set('Authorization', bearer)
+      .set('Idempotency-Key', key)
+      .send(body);
+  }
+
+  async function claims(key: string) {
+    const result = await db.query(
+      `SELECT route, response_body, response_status FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, key],
+    );
+    return result.rows;
+  }
+
+  async function expectAudits(id: string, count: number) {
+    const result = await db.query(
+      `SELECT count(*)::int AS total FROM app_database.audit_logs
+       WHERE actor_staff_profile_id = $1 AND resource_id = $2`,
+      [staffProfileId, id],
+    );
+    expect(result.rows).toEqual([{ total: count }]);
+  }
+
+  it('creates one language for concurrent retries and returns current data after PATCH', async () => {
+    const key = randomUUID();
+    const code = `${CODE}r`;
+    const body = { code, name: 'Retry language', nativeName: 'বাংলা' };
+    const replies = await Promise.all(
+      Array.from({ length: 5 }, () => post('languages', key, body).expect(201)),
+    );
+    const { id } = (replies[0].body as Envelope<LanguageItem>).data;
+    for (const reply of replies) {
+      expect(reply.body).toMatchObject({ data: { id, code, revision: 1 } });
+    }
+    await post('languages', key, { ...body, name: 'Changed' }).expect(409);
+    await post('languages', key, body, 'Bearer reviewer-only').expect(403);
+    await expectAudits(id, 1);
+    await request(httpServer).patch(`/api/v1/admin/languages/${id}`)
+      .set('Authorization', BEARER).set('If-Match', '"1"')
+      .send({ name: 'Edited language', isActive: false }).expect(200);
+    const replay = await post('languages', key, body).expect(201);
+    expect(replay.body).toMatchObject({
+      data: { id, name: 'Edited language', isActive: false, revision: 2 },
+    });
+    await expectAudits(id, 2);
+    expect(await claims(key)).toEqual([{
+      route: '/api/v1/admin/languages', response_status: 201, response_body: { resourceId: id },
+    }]);
+  });
+
+  it('releases the claim after a case-insensitive code conflict', async () => {
+    const key = randomUUID();
+    const code = `${CODE}f`;
+    await post('languages', randomUUID(), { code, name: 'First' }).expect(201);
+    await post('languages', key, { code: code.toUpperCase(), name: 'Second' }).expect(409);
+    expect(await claims(key)).toEqual([]);
+    await post('languages', key, { code: `${CODE}g`, name: 'Second' }).expect(201);
+  });
+
+  it('requires a valid key and accepts only one concurrent language payload', async () => {
+    const key = randomUUID();
+    const body = { code: `${CODE}a`, name: 'One' };
+    await request(httpServer).post('/api/v1/admin/languages')
+      .set('Authorization', BEARER).send(body).expect(428);
+    await post('languages', 'short', body).expect(422);
+    const replies = await Promise.all([
+      post('languages', key, body),
+      post('languages', key, { code: `${CODE}b`, name: 'Two' }),
+    ]);
+    expect(replies.map((reply) => reply.status).sort()).toEqual([201, 409]);
+    expect(await claims(key)).toHaveLength(1);
   });
 });

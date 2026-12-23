@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { CreateTaxonomyDto } from './dto/create-taxonomy.dto';
 import type { UpdateTaxonomyDto } from './dto/update-taxonomy.dto';
 import type { ListTaxonomyQueryDto } from './dto/list-taxonomy-query.dto';
@@ -41,6 +42,7 @@ export class AdminTaxonomyService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async list(
@@ -113,15 +115,28 @@ export class AdminTaxonomyService {
     kind: TaxonomyKind,
     auth: AuthUser,
     dto: CreateTaxonomyDto,
+    key: string,
     requestId?: string,
   ): Promise<TaxonomyItemDto> {
     const staff = await this.staffContext.resolve(auth);
     const table = TAXONOMY_TABLE[kind];
     const name = dto.name.trim().normalize('NFKC');
-    const slug = await this.buildUniqueSlug(table, name);
 
     try {
       const created = await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimCreate(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: `/api/v1/admin/${table}`,
+          key,
+          payload: dto,
+        });
+        if (claim.kind === 'replay') {
+          const existing = await this.fetch(kind, claim.resourceId, client);
+          if (!existing) throw this.notFound(kind);
+          return existing;
+        }
+        const slug = await this.buildUniqueSlug(client, table, name);
         const inserted = await client.query<TaxonomyRow>(
           `
             INSERT INTO app_database.${table}
@@ -153,6 +168,7 @@ export class AdminTaxonomyService {
           client,
         );
 
+        await this.idempotency.completeCreate(client, claim.recordId, row.id);
         return row;
       });
 
@@ -252,18 +268,20 @@ export class AdminTaxonomyService {
     kind: TaxonomyKind,
     auth: AuthUser,
     id: string,
+    key: string,
     requestId?: string,
   ): Promise<TaxonomyItemDto> {
-    return this.setActive(kind, auth, id, false, requestId);
+    return this.setActive(kind, auth, id, false, key, requestId);
   }
 
   async restore(
     kind: TaxonomyKind,
     auth: AuthUser,
     id: string,
+    key: string,
     requestId?: string,
   ): Promise<TaxonomyItemDto> {
-    return this.setActive(kind, auth, id, true, requestId);
+    return this.setActive(kind, auth, id, true, key, requestId);
   }
 
   private async setActive(
@@ -271,12 +289,35 @@ export class AdminTaxonomyService {
     auth: AuthUser,
     id: string,
     active: boolean,
+    key: string,
     requestId?: string,
   ): Promise<TaxonomyItemDto> {
     const staff = await this.staffContext.resolve(auth);
     const table = TAXONOMY_TABLE[kind];
 
+    const resourceId = id.toLowerCase();
+    const action = active ? 'restore' : 'archive';
     const updated = await this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimPost(client, {
+        actorType: 'STAFF',
+        actorId: staff.staffProfileId,
+        route: `/api/v1/admin/${table}/:id/${action}`,
+        key,
+        payload: { resourceId },
+      }, 200);
+      if (claim.kind === 'replay' && claim.body.resourceId !== resourceId) {
+        throw new Error('Invalid stored status result.');
+      }
+
+      // Serialize fresh decisions on this row. A retry only reads current state.
+      const current = await this.fetch(kind, resourceId, client, claim.kind === 'new');
+      if (!current) throw this.notFound(kind);
+      if (claim.kind === 'replay') return current;
+      if (current.is_active === active) {
+        await this.idempotency.completePost(client, claim.recordId, 200, { resourceId });
+        return current;
+      }
+
       const result = await client.query<TaxonomyRow>(
         `
           UPDATE app_database.${table}
@@ -288,7 +329,7 @@ export class AdminTaxonomyService {
           RETURNING id, name, slug, description, display_order, is_active,
                     archived_at, revision, created_at, updated_at
         `,
-        [id, active],
+        [resourceId, active],
       );
       const row = result.rows[0];
       if (!row) {
@@ -301,12 +342,13 @@ export class AdminTaxonomyService {
           actorStaffProfileId: staff.staffProfileId,
           action: active ? `${kind}_RESTORED` : `${kind}_ARCHIVED`,
           resourceType: TAXONOMY_RESOURCE[kind],
-          resourceId: id,
+          resourceId,
           requestId,
         },
         client,
       );
 
+      await this.idempotency.completePost(client, claim.recordId, 200, { resourceId });
       return row;
     });
 
@@ -316,17 +358,20 @@ export class AdminTaxonomyService {
   private async fetch(
     kind: TaxonomyKind,
     id: string,
+    client?: PoolClient,
+    lock = false,
   ): Promise<TaxonomyRow | null> {
     const table = TAXONOMY_TABLE[kind];
-    const result = await this.database.query<TaxonomyRow>(
-      `
+    const sql = `
         SELECT id, name, slug, description, display_order, is_active,
                archived_at, revision, created_at, updated_at
         FROM app_database.${table}
         WHERE id = $1
-      `,
-      [id],
-    );
+        ${lock ? 'FOR UPDATE' : ''}
+      `;
+    const result = client
+      ? await client.query<TaxonomyRow>(sql, [id])
+      : await this.database.query<TaxonomyRow>(sql, [id]);
     return result.rows[0] ?? null;
   }
 
@@ -346,11 +391,12 @@ export class AdminTaxonomyService {
   }
 
   private async buildUniqueSlug(
+    client: PoolClient,
     table: string,
     name: string,
   ): Promise<string> {
     const base = this.slugify(name);
-    const existing = await this.database.query<{ exists: boolean }>(
+    const existing = await client.query<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM app_database.${table} WHERE slug = $1) AS exists`,
       [base],
     );
