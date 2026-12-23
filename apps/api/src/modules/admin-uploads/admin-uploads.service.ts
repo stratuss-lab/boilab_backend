@@ -68,75 +68,116 @@ export class AdminUploadsService {
   async createUpload(
     auth: AuthUser,
     dto: CreateUploadDto,
+    key: string,
     requestId?: string,
   ): Promise<CreateUploadResponseDto> {
     const staff = await this.staffContext.resolve(auth);
-
     this.assertContentPolicy(dto);
 
-    const key = `quarantine/${dto.type.toLowerCase()}/${randomUUID()}/${dto.fileName}`;
+    return this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimCreate(client, {
+        actorType: 'STAFF',
+        actorId: staff.staffProfileId,
+        route: '/api/v1/admin/uploads',
+        key,
+        payload: dto,
+      });
+      if (claim.kind === 'replay') {
+        return this.replayUpload(client, staff.staffProfileId, claim.resourceId, dto);
+      }
 
-    const presigned = await this.storage.createUploadUrl({
-      key,
-      contentType: dto.contentType,
+      const objectKey = `quarantine/${dto.type.toLowerCase()}/${randomUUID()}/${dto.fileName}`;
+      const presigned = await this.storage.createUploadUrl({
+        key: objectKey,
+        contentType: dto.contentType,
+      });
+      const inserted = await client.query<IdRow>(
+        `
+          INSERT INTO app_database.uploads (
+            created_by_staff_id,
+            type,
+            file_name,
+            content_type,
+            size_bytes,
+            checksum_sha256,
+            s3_bucket,
+            s3_key,
+            presign_expires_at,
+            status
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'UPLOADING')
+          RETURNING id
+        `,
+        [
+          staff.staffProfileId,
+          dto.type,
+          dto.fileName,
+          dto.contentType,
+          dto.sizeBytes,
+          dto.checksumSha256 ?? null,
+          this.storage.privateBucket,
+          objectKey,
+          presigned.expiresAt,
+        ],
+      );
+
+      const id = inserted.rows[0].id;
+
+      await this.audit.record(
+        {
+          actorType: 'STAFF',
+          actorStaffProfileId: staff.staffProfileId,
+          action: 'UPLOAD_CREATED',
+          resourceType: 'upload',
+          resourceId: id,
+          requestId,
+          metadata: { type: dto.type, fileName: dto.fileName },
+        },
+        client,
+      );
+
+      await this.idempotency.completeCreate(client, claim.recordId, id);
+      return { uploadId: id, url: presigned.url, expiresAt: presigned.expiresAt };
     });
+  }
 
-    const uploadId = await this.database.withTransaction(
-      async (client) => {
-        const inserted = await client.query<IdRow>(
-          `
-            INSERT INTO app_database.uploads (
-              created_by_staff_id,
-              type,
-              file_name,
-              content_type,
-              size_bytes,
-              checksum_sha256,
-              s3_bucket,
-              s3_key,
-              presign_expires_at,
-              status
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'UPLOADING')
-            RETURNING id
-          `,
-          [
-            staff.staffProfileId,
-            dto.type,
-            dto.fileName,
-            dto.contentType,
-            dto.sizeBytes,
-            dto.checksumSha256 ?? null,
-            this.storage.privateBucket,
-            key,
-            presigned.expiresAt,
-          ],
-        );
-
-        const id = inserted.rows[0].id;
-
-        await this.audit.record(
-          {
-            actorType: 'STAFF',
-            actorStaffProfileId: staff.staffProfileId,
-            action: 'UPLOAD_CREATED',
-            resourceType: 'upload',
-            resourceId: id,
-            requestId,
-            metadata: { type: dto.type, fileName: dto.fileName },
-          },
-          client,
-        );
-
-        return id;
-      },
+  private async replayUpload(
+    client: PoolClient,
+    staffId: string,
+    uploadId: string,
+    dto: CreateUploadDto,
+  ): Promise<CreateUploadResponseDto> {
+    // Serialize the eligibility check with complete and abort. Never persist a signed URL.
+    const result = await client.query<{
+      s3_key: string;
+      presign_expires_at: Date | null;
+    }>(
+      `SELECT s3_key, presign_expires_at FROM app_database.uploads
+       WHERE id = $1 AND created_by_staff_id = $2 AND status = 'UPLOADING'
+         AND s3_bucket = $3 AND type = $4 AND content_type = $5 AND file_name = $6
+         AND completed_at IS NULL AND aborted_at IS NULL
+         AND presign_expires_at > clock_timestamp()
+       FOR UPDATE`,
+      [uploadId, staffId, this.storage.privateBucket, dto.type, dto.contentType, dto.fileName],
     );
-
-    return {
-      uploadId,
-      url: presigned.url,
-      expiresAt: presigned.expiresAt,
-    };
+    const row = result.rows[0];
+    const parts = row?.s3_key.split('/');
+    if (!row?.presign_expires_at || !parts || parts.length !== 4 ||
+        parts[0] !== 'quarantine' || parts[1] !== dto.type.toLowerCase() ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(parts[2]) ||
+        parts[3] !== dto.fileName) {
+      throw new ApiException(
+        ErrorCodes.Conflict,
+        'Upload no longer available for writing. Check its status before starting a new upload.',
+        HttpStatus.CONFLICT,
+      );
+    }
+    const signed = await this.storage.createUploadUrl({
+      key: row.s3_key,
+      contentType: dto.contentType,
+      notAfter: row.presign_expires_at,
+    });
+    return { uploadId, url: signed.url, expiresAt: signed.expiresAt };
   }
 
   async getUpload(

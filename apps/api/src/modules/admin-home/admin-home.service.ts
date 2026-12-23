@@ -1,10 +1,11 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { DatabaseService } from '@app/database/database.service';
 import type { ListHomeSectionsQueryDto } from './dto/list-home-sections-query.dto';
 import type { CreateHomeSectionDto } from './dto/create-home-section.dto';
@@ -60,6 +61,7 @@ export class AdminHomeService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async list(
@@ -111,16 +113,13 @@ export class AdminHomeService {
   }
 
   async get(sectionId: string): Promise<HomeSectionDetailDto> {
-    const detail = await this.fetchDetail(this.database, sectionId);
-    if (!detail) {
-      throw this.notFound();
-    }
-    return detail;
+    return this.requireDetail(sectionId);
   }
 
   async create(
     auth: AuthUser,
     dto: CreateHomeSectionDto,
+    key: string,
     requestId?: string,
   ): Promise<HomeSectionDetailDto> {
     const staff = await this.staffContext.resolve(auth);
@@ -128,7 +127,19 @@ export class AdminHomeService {
 
     const status = dto.status ?? 'INACTIVE';
     try {
-      const created = await this.database.withTransaction(async (client) => {
+      return await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimCreate(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: '/api/v1/admin/home-sections',
+          key,
+          payload: dto,
+        });
+        if (claim.kind === 'replay') {
+          return this.requireDetail(claim.resourceId, client);
+        }
+
+
         const inserted = await client.query<{ id: string }>(
           `
             INSERT INTO app_database.home_sections
@@ -167,10 +178,10 @@ export class AdminHomeService {
           },
           client,
         );
-        return id;
+        const detail = await this.requireDetail(id, client);
+        await this.idempotency.completeCreate(client, claim.recordId, id);
+        return detail;
       });
-
-      return this.requireDetail(created);
     } catch (error) {
       throw this.mapWriteError(error);
     }
@@ -320,20 +331,11 @@ export class AdminHomeService {
     return this.requireDetail(sectionId);
   }
 
-  private async requireDetail(id: string): Promise<HomeSectionDetailDto> {
-    const detail = await this.fetchDetail(this.database, id);
-    if (!detail) {
-      throw this.notFound();
-    }
-    return detail;
-  }
-
-  private async fetchDetail(
-    executor: DatabaseService,
+  private async requireDetail(
     sectionId: string,
-  ): Promise<HomeSectionDetailDto | null> {
-    const result = await executor.query<DetailRow>(
-      `
+    client?: PoolClient,
+  ): Promise<HomeSectionDetailDto> {
+    const sql = `
         SELECT s.id, s.key, s.title, s.type, s.collection_id, s.locale, s.status,
                s.visibility, s.display_order, s.revision, s.created_at,
                s.updated_at, s.config, s.activated_at, s.deactivated_at,
@@ -344,11 +346,13 @@ export class AdminHomeService {
                 WHERE sb.home_section_id = s.id) AS books
         FROM app_database.home_sections s
         WHERE s.id = $1
-      `,
-      [sectionId],
-    );
+      `;
+    const result = client
+      ? await client.query<DetailRow>(sql, [sectionId])
+      : await this.database.query<DetailRow>(sql, [sectionId]);
     const row = result.rows[0];
-    return row ? this.toDetail(row) : null;
+    if (!row) throw this.notFound();
+    return this.toDetail(row);
   }
 
   private toSummary(row: SummaryRow): HomeSectionSummaryDto {
