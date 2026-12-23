@@ -4,6 +4,7 @@ import type { AuthUser } from '@app/auth/auth-user';
 import type { StaffContextService } from '@app/auth/staff-context.service';
 import type { AuditService } from '@app/audit/audit.service';
 import type { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { StorageService } from '@app/storage/storage.service';
 import { AdminBookVersionsService } from './admin-book-versions.service';
 
@@ -42,6 +43,29 @@ function makeService(options: Options = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
+      if (sql.includes('SELECT id FROM app_database.books')) {
+        const rows = options.bookExists === false ? [] : [{ id: 'b1' }];
+        return Promise.resolve({ rows, rowCount: rows.length });
+      }
+      if (/SELECT source_upload_id/.test(sql)) {
+        if (options.versionMissing) {
+          return Promise.resolve({ rows: [], rowCount: 0 });
+        }
+        const source =
+          options.sourceUploadId === undefined
+            ? 'up1'
+            : options.sourceUploadId;
+        return Promise.resolve({
+          rows: [{ source_upload_id: source }],
+          rowCount: 1,
+        });
+      }
       if (/INSERT INTO app_database\.book_versions/.test(sql)) {
         if (options.insertError) {
           return Promise.reject(
@@ -70,25 +94,6 @@ function makeService(options: Options = {}) {
 
   const poolQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
-      if (/SELECT EXISTS/.test(sql)) {
-        return Promise.resolve({
-          rows: [{ exists: options.bookExists ?? true }],
-          rowCount: 1,
-        });
-      }
-      if (/SELECT source_upload_id/.test(sql)) {
-        if (options.versionMissing) {
-          return Promise.resolve({ rows: [], rowCount: 0 });
-        }
-        const source =
-          options.sourceUploadId === undefined
-            ? 'up1'
-            : options.sourceUploadId;
-        return Promise.resolve({
-          rows: [{ source_upload_id: source }],
-          rowCount: 1,
-        });
-      }
       if (/FROM app_database\.book_versions\s+WHERE id/.test(sql)) {
         return Promise.resolve({ rows: [], rowCount: 0 });
       }
@@ -108,6 +113,7 @@ function makeService(options: Options = {}) {
     audit,
     staffContext,
     storage,
+    new IdempotencyService(),
   );
 }
 
@@ -118,6 +124,7 @@ describe('AdminBookVersionsService', () => {
       AUTH,
       'b1',
       { versionLabel: '1.0' },
+      'test-key',
       'req',
     );
     expect(result).toMatchObject({
@@ -130,28 +137,28 @@ describe('AdminBookVersionsService', () => {
   it('maps a duplicate label to 409', async () => {
     const service = makeService({ insertError: { code: '23505' } });
     await expect(
-      service.createVersion(AUTH, 'b1', { versionLabel: '1.0' }, 'req'),
+      service.createVersion(AUTH, 'b1', { versionLabel: '1.0' }, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
   it('404s when creating a version for a missing book', async () => {
     const service = makeService({ bookExists: false });
     await expect(
-      service.createVersion(AUTH, 'missing', { versionLabel: '1.0' }, 'req'),
+      service.createVersion(AUTH, 'missing', { versionLabel: '1.0' }, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
   });
 
   it('422s validation when the version has no source upload', async () => {
     const service = makeService({ sourceUploadId: null });
     await expect(
-      service.triggerValidation(AUTH, 'b1', 'v1', 'req'),
+      service.triggerValidation(AUTH, 'b1', 'v1', 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
 
   it('404s validation when the version is missing', async () => {
     const service = makeService({ versionMissing: true });
     await expect(
-      service.triggerValidation(AUTH, 'b1', 'missing', 'req'),
+      service.triggerValidation(AUTH, 'b1', 'missing', 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
   });
 

@@ -1,11 +1,12 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { QueryResultRow } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
 import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import { StorageService } from '@app/storage/storage.service';
 import type { CreateVersionDto } from './dto/create-version.dto';
 import type {
@@ -58,6 +59,7 @@ export class AdminBookVersionsService {
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
     private readonly storage: StorageService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async listVersions(
@@ -82,13 +84,29 @@ export class AdminBookVersionsService {
     auth: AuthUser,
     bookId: string,
     dto: CreateVersionDto,
+    key: string,
     requestId?: string,
   ): Promise<CreateVersionResponseDto> {
     const staff = await this.staffContext.resolve(auth);
-    await this.assertBookExists(bookId);
 
     try {
       return await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimPost(client, {
+          actorType: 'STAFF', actorId: staff.staffProfileId,
+          route: '/api/v1/admin/books/:bookId/versions', key,
+          payload: { bookId: bookId.toLowerCase(), body: dto },
+        }, 201);
+        if (claim.kind === 'replay') {
+          const { id, versionLabel, status, validationState } = claim.body;
+          if (typeof id !== 'string' || typeof versionLabel !== 'string' ||
+              versionLabel !== dto.versionLabel.trim() ||
+              typeof status !== 'string' || typeof validationState !== 'string') {
+            throw new Error('Invalid stored version creation result.');
+          }
+          return { id, versionLabel, status, validationState };
+        }
+
+        await this.lockBook(client, bookId);
         const inserted = await client.query<VersionRow>(
           `
             INSERT INTO app_database.book_versions (
@@ -120,12 +138,14 @@ export class AdminBookVersionsService {
           client,
         );
 
-        return {
+        const result = {
           id: version.id,
           versionLabel: version.version_label,
           status: version.status,
           validationState: version.validation_state,
         };
+        await this.idempotency.completePost(client, claim.recordId, 201, result);
+        return result;
       });
     } catch (error) {
       throw this.mapWriteError(error);
@@ -180,34 +200,27 @@ export class AdminBookVersionsService {
     auth: AuthUser,
     bookId: string,
     versionId: string,
+    key: string,
     requestId?: string,
   ): Promise<ValidationRunResponseDto> {
     const staff = await this.staffContext.resolve(auth);
 
-    const versionResult = await this.database.query<{
-      source_upload_id: string | null;
-    }>(
-      `
-        SELECT source_upload_id
-        FROM app_database.book_versions
-        WHERE id = $1 AND book_id = $2
-      `,
-      [versionId, bookId],
-    );
-    const version = versionResult.rows[0];
-    if (!version) {
-      throw this.notFound('Book version not found.');
-    }
-    if (!version.source_upload_id) {
-      throw new ApiException(
-        ErrorCodes.ValidationFailed,
-        'Version has no source upload to validate.',
-        HttpStatus.UNPROCESSABLE_ENTITY,
-      );
-    }
-
     try {
       return await this.database.withTransaction(async (client) => {
+        const claim = await this.idempotency.claimPost(client, {
+          actorType: 'STAFF', actorId: staff.staffProfileId,
+          route: '/api/v1/admin/books/:bookId/validation-runs', key,
+          payload: { bookId: bookId.toLowerCase(), versionId: versionId.toLowerCase() },
+        }, 202);
+        if (claim.kind === 'replay') {
+          const { jobId, status } = claim.body;
+          if (typeof jobId !== 'string' || status !== 'QUEUED') {
+            throw new Error('Invalid stored validation result.');
+          }
+          return { jobId, status };
+        }
+
+        const uploadId = await this.loadSourceUploadId(client, bookId, versionId);
         const job = await client.query<{ id: string }>(
           `
             INSERT INTO app_database.processing_jobs (
@@ -223,9 +236,9 @@ export class AdminBookVersionsService {
           [
             versionId,
             staff.staffProfileId,
+            versionId.toLowerCase(),
             versionId,
-            versionId,
-            version.source_upload_id,
+            uploadId,
           ],
         );
         const jobId = job.rows[0].id;
@@ -243,7 +256,9 @@ export class AdminBookVersionsService {
           client,
         );
 
-        return { jobId, status: 'QUEUED' };
+        const result = { jobId, status: 'QUEUED' };
+        await this.idempotency.completePost(client, claim.recordId, 202, result);
+        return result;
       });
     } catch (error) {
       if (this.pgCode(error) === PG_UNIQUE_VIOLATION) {
@@ -350,12 +365,41 @@ export class AdminBookVersionsService {
     };
   }
 
-  private async assertBookExists(bookId: string): Promise<void> {
-    const result = await this.database.query<{ exists: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM app_database.books WHERE id = $1) AS exists`,
+  private async loadSourceUploadId(
+    client: PoolClient,
+    bookId: string,
+    versionId: string,
+  ): Promise<string> {
+    const versionResult = await client.query<{
+      source_upload_id: string | null;
+    }>(
+      `
+        SELECT source_upload_id
+        FROM app_database.book_versions
+        WHERE id = $1 AND book_id = $2 FOR SHARE
+      `,
+      [versionId, bookId],
+    );
+    const version = versionResult.rows[0];
+    if (!version) {
+      throw this.notFound('Book version not found.');
+    }
+    if (!version.source_upload_id) {
+      throw new ApiException(
+        ErrorCodes.ValidationFailed,
+        'Version has no source upload to validate.',
+        HttpStatus.UNPROCESSABLE_ENTITY,
+      );
+    }
+    return version.source_upload_id;
+  }
+
+  private async lockBook(client: PoolClient, bookId: string): Promise<void> {
+    const result = await client.query<{ id: string }>(
+      'SELECT id FROM app_database.books WHERE id = $1 FOR KEY SHARE',
       [bookId],
     );
-    if (!result.rows[0].exists) {
+    if (!result.rows[0]) {
       throw this.notFound('Book not found.');
     }
   }

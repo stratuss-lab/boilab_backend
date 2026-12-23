@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Param,
   ParseUUIDPipe,
@@ -10,7 +11,9 @@ import {
 } from '@nestjs/common';
 import {
   ApiAcceptedResponse,
+  ApiConflictResponse,
   ApiCreatedResponse,
+  ApiHeader,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
@@ -55,14 +58,20 @@ export class AdminBookVersionsController {
   @Idempotent()
   @Post('versions')
   @ApiOperation({ summary: 'Create a DRAFT book version' })
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiCreatedResponse({ type: CreateVersionResponseDto })
   createVersion(
     @CurrentUser() auth: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CreateVersionDto,
     @Req() request: RequestWithId,
   ) {
-    return this.service.createVersion(auth, bookId, dto, request.requestId);
+    return this.service.createVersion(auth, bookId, dto, key, request.requestId);
   }
 
   @Get('versions/:versionId')
@@ -81,10 +90,16 @@ export class AdminBookVersionsController {
   @HttpCode(202)
   @Post('validation-runs')
   @ApiOperation({ summary: 'Queue a validation run for a version' })
+  @ApiHeader({
+    name: 'Idempotency-Key', required: true,
+    description: '8-128 characters. Reuse for retries within 24 hours.',
+  })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiAcceptedResponse({ type: ValidationRunResponseDto })
   triggerValidation(
     @CurrentUser() auth: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: TriggerValidationDto,
     @Req() request: RequestWithId,
   ) {
@@ -92,6 +107,7 @@ export class AdminBookVersionsController {
       auth,
       bookId,
       dto.versionId,
+      key,
       request.requestId,
     );
   }

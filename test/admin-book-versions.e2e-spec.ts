@@ -117,6 +117,11 @@ describe('Admin Book Versions/Assets/Validation (e2e)', () => {
       await db.withTransaction(async (client) => {
         await client.query('SET LOCAL session_replication_role = replica');
         await client.query(
+          `DELETE FROM app_database.idempotency_records
+           WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
+        await client.query(
           'DELETE FROM app_database.book_files WHERE book_id = $1',
           [bookId],
         );
@@ -131,9 +136,10 @@ describe('Admin Book Versions/Assets/Validation (e2e)', () => {
         await client.query('DELETE FROM app_database.books WHERE id = $1', [
           bookId,
         ]);
-        await client.query('DELETE FROM app_database.uploads WHERE id = $1', [
-          uploadId,
-        ]);
+        await client.query(
+          'DELETE FROM app_database.uploads WHERE created_by_staff_id = $1',
+          [staffProfileId],
+        );
         await client.query(
           'DELETE FROM app_database.audit_logs WHERE actor_staff_profile_id = $1',
           [staffProfileId],
@@ -269,5 +275,135 @@ describe('Admin Book Versions/Assets/Validation (e2e)', () => {
     }>;
     expect(body.data.url).toContain('http');
     expect(body.data.delivery).toBe('s3');
+  });
+
+  function post(path: string, key: string, body: object, target = bookId) {
+    return request(httpServer)
+      .post(`/api/v1/admin/books/${target}/${path}`)
+      .set('Authorization', BEARER)
+      .set('Idempotency-Key', key)
+      .send(body);
+  }
+
+  async function repeat<T>(path: string, key: string, body: object, status: number): Promise<T> {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => post(path, key, body).expect(status)),
+    );
+    const results = responses.map((response) => (response.body as Envelope<T>).data);
+    for (const result of results) expect(result).toEqual(results[0]);
+    return results[0];
+  }
+
+  async function expectOneAudit(action: string, id: string) {
+    const saved = await db.query(
+      `SELECT id FROM app_database.audit_logs
+       WHERE actor_staff_profile_id = $1 AND action = $2 AND resource_id = $3`,
+      [staffProfileId, action, id],
+    );
+    expect(saved.rows).toHaveLength(1);
+  }
+
+  async function createUpload(status: 'CLEAN' | 'PROCESSING') {
+    const result = await db.query<{ id: string }>(
+      `INSERT INTO app_database.uploads
+         (created_by_staff_id, type, file_name, content_type, size_bytes, checksum_sha256, s3_bucket, s3_key, status)
+       VALUES ($1, 'EPUB', 'retry.epub', 'application/epub+zip', 1000, $2, 'test-bucket', $3, $4)
+       RETURNING id`,
+      [staffProfileId, 'b'.repeat(64), `quarantine/epub/${randomUUID()}/retry.epub`, status],
+    );
+    return result.rows[0].id;
+  }
+
+  it('creates one version for five retries and rejects a different label or book', async () => {
+    const key = randomUUID();
+    const body = { versionLabel: 'retry-v1', changelog: 'Test only' };
+    const saved = await repeat<{ id: string }>('versions', key, body, 201);
+    await post('versions', key, { ...body, versionLabel: 'changed' }).expect(409);
+    await post('versions', key, body, randomUUID()).expect(409);
+    const versions = await db.query(
+      'SELECT id FROM app_database.book_versions WHERE book_id = $1 AND version_label = $2',
+      [bookId, body.versionLabel],
+    );
+    expect(versions.rows).toEqual([{ id: saved.id }]);
+    await expectOneAudit('BOOK_VERSION_CREATED', saved.id);
+    const stored = await db.query(
+      `SELECT response_body FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, key],
+    );
+    expect(stored.rows).toEqual([{ response_body: {
+      id: saved.id, versionLabel: body.versionLabel, status: 'DRAFT', validationState: 'PENDING',
+    } }]);
+  });
+
+  it('releases the claim after a missing source upload rolls back creation', async () => {
+    const key = randomUUID();
+    const versionLabel = 'retry-fk';
+    await post('versions', key, { versionLabel, sourceUploadId: randomUUID() }).expect(422);
+    await post('versions', key, { versionLabel, sourceUploadId: uploadId }).expect(201);
+  });
+
+  it('keeps keys route-specific and replays one validation job even after it finishes', async () => {
+    const key = randomUUID();
+    const created = await post('versions', key, {
+      versionLabel: 'retry-validation', sourceUploadId: uploadId,
+    }).expect(201);
+    const target = (created.body as Envelope<{ id: string }>).data.id;
+    const body = { versionId: target };
+    const job = await repeat<{ jobId: string }>('validation-runs', key, body, 202);
+    await post('validation-runs', key, { versionId: randomUUID() }).expect(409);
+    await post('validation-runs', key, body, randomUUID()).expect(409);
+    await post('validation-runs', randomUUID(), { versionId: target.toUpperCase() }).expect(409);
+    await db.query(
+      `UPDATE app_database.processing_jobs SET status = 'SUCCEEDED', completed_at = now()
+       WHERE id = $1 AND requested_by_staff_id = $2`,
+      [job.jobId, staffProfileId],
+    );
+    const replay = await post('validation-runs', key, body).expect(202);
+    expect((replay.body as Envelope<unknown>).data).toEqual({ jobId: job.jobId, status: 'QUEUED' });
+    const jobs = await db.query(
+      `SELECT id, status FROM app_database.processing_jobs
+       WHERE resource_type = 'book_version' AND resource_id = $1`,
+      [target],
+    );
+    expect(jobs.rows).toEqual([{ id: job.jobId, status: 'SUCCEEDED' }]);
+    await expectOneAudit('BOOK_VERSION_VALIDATION_REQUESTED', target);
+  });
+
+  it('allows the same attachment request to succeed once the upload is CLEAN', async () => {
+    const key = randomUUID();
+    const body = { uploadId: await createUpload('PROCESSING'), role: 'EPUB' };
+    await post('assets', key, body).expect(409);
+    await db.query(
+      `UPDATE app_database.uploads SET status = 'CLEAN' WHERE id = $1`,
+      [body.uploadId],
+    );
+    await post('assets', key, body).expect(201);
+  });
+
+  it('attaches once and never reactivates a retired EPUB when an older request is retried', async () => {
+    const key = randomUUID();
+    const body = { uploadId: await createUpload('CLEAN'), role: 'EPUB' };
+    const first = await repeat<{ assetId: string }>('assets', key, body, 201);
+    await post('assets', key, { ...body, role: 'COVER' }).expect(409);
+    await post('assets', key, body, randomUUID()).expect(409);
+    const replacement = await post('assets', randomUUID(), {
+      uploadId: await createUpload('CLEAN'), role: 'EPUB',
+    }).expect(201);
+    const currentId = (replacement.body as Envelope<{ assetId: string }>).data.assetId;
+    const replay = await post('assets', key, body).expect(201);
+    expect((replay.body as Envelope<unknown>).data).toEqual(first);
+    const active = await db.query(
+      `SELECT id FROM app_database.book_files WHERE book_id = $1
+       AND role = 'EPUB' AND is_primary AND status = 'ACTIVE' AND book_version_id IS NULL`,
+      [bookId],
+    );
+    expect(active.rows).toEqual([{ id: currentId }]);
+    const old = await db.query(
+      'SELECT id, status, is_primary FROM app_database.book_files WHERE upload_id = $1',
+      [body.uploadId],
+    );
+    expect(old.rows).toEqual([{ id: first.assetId, status: 'RETIRED', is_primary: false }]);
+    await expectOneAudit('BOOK_ASSET_ATTACHED', first.assetId);
   });
 });
