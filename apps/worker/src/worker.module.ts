@@ -1,3 +1,4 @@
+import { IdempotencyCleanupService } from './maintenance/idempotency-cleanup.service';
 import { Module } from '@nestjs/common';
 import { AppConfigModule } from '@app/config/config.module';
 import { DatabaseModule } from '@app/database/database.module';
@@ -27,6 +28,7 @@ import { JobProcessorService } from './jobs/job-processor.service';
     AuditModule,
   ],
   providers: [
+    IdempotencyCleanupService,
     PartitionMaintenanceService,
     SuperAdminBootstrapService,
     JobProcessorService,

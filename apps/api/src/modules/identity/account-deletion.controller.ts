@@ -1,5 +1,5 @@
-import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
-import { ApiCreatedResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Headers, HttpCode, Post } from '@nestjs/common';
+import { ApiConflictResponse, ApiCreatedResponse, ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
 import { NoStore } from '@app/cache/cache-policy.decorator';
 import { CurrentUser } from '@app/common/decorators/current-user.decorator';
@@ -21,12 +21,15 @@ export class AccountDeletionController {
   @Post()
   @HttpCode(201)
   @ApiOperation({ summary: 'Request account deletion (idempotent; grace period)' })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: '8–128 characters. Reuse for retries within 24 hours.' })
+  @ApiConflictResponse({ description: 'Key already used for a different request or result unavailable.' })
   @ApiCreatedResponse({ type: AccountDeletionDto })
   request(
     @CurrentUser() auth: AuthUser,
+    @Headers('idempotency-key') key: string,
     @Body() dto: RequestAccountDeletionDto,
   ): Promise<AccountDeletionDto> {
-    return this.identityService.requestAccountDeletion(auth, dto);
+    return this.identityService.requestAccountDeletion(auth, dto, key);
   }
 
   @Get()

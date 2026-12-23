@@ -77,10 +77,12 @@ export class AssetValidationService {
 
   async validateUpload(
     uploadId: string,
-    options?: { jobId?: string },
+    options?: { jobId?: string; bookVersionId?: string | null },
   ): Promise<AssetValidationOutcome> {
     const upload = await this.loadUpload(uploadId);
-    const bookVersionId = await this.findBookVersionId(uploadId);
+    const bookVersionId = options?.bookVersionId === undefined
+      ? await this.findBookVersionId(uploadId)
+      : options.bookVersionId;
     const jobId = await this.startJob(uploadId, options?.jobId);
 
     const tempPath = join(
@@ -225,7 +227,7 @@ export class AssetValidationService {
           SET status = 'RUNNING',
               attempt_count = attempt_count + 1,
               started_at = now()
-          WHERE id = $1
+          WHERE id = $1 AND status = 'QUEUED' AND job_type = 'ASSET_VALIDATION'
           RETURNING id
         `,
         [existingJobId],
@@ -233,6 +235,7 @@ export class AssetValidationService {
       if (updated.rows[0]) {
         return updated.rows[0].id;
       }
+      throw new Error('Validation job no longer queued.');
     }
 
     const result = await this.database.query<InsertedRow>(
@@ -274,6 +277,7 @@ export class AssetValidationService {
               error_code = 'VALIDATION_ERROR',
               error_message = $2,
               failed_at = now(),
+              completed_at = now(),
               updated_at = now()
           WHERE id = $1
         `,
@@ -315,14 +319,15 @@ export class AssetValidationService {
       );
 
       if (outcome.bookVersionId) {
-        await client.query(
+        const updated = await client.query(
           `
             UPDATE app_database.book_versions
             SET validation_state = $2, updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND source_upload_id = $3
           `,
-          [outcome.bookVersionId, outcome.versionState],
+          [outcome.bookVersionId, outcome.versionState, outcome.uploadId],
         );
+        if (updated.rowCount !== 1) throw new Error('Version source changed during validation.');
       }
 
       await client.query(

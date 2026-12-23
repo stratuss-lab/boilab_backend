@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import {
   HttpStatus,
   Injectable,
@@ -52,6 +53,7 @@ export class IdentityService {
     private readonly database: DatabaseService,
     private readonly cognitoUserInfo: CognitoUserInfoService,
     private readonly userContext: UserContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async updateMe(
@@ -60,30 +62,32 @@ export class IdentityService {
     ifMatch?: string,
   ): Promise<MeResponseDto> {
     const { userId } = await this.userContext.resolve(auth);
-    const current = await this.database.query<{ revision: number }>(
-      `SELECT revision FROM app_database.users
-         WHERE id = $1 AND status = 'ACTIVE' AND deleted_at IS NULL`,
-      [userId],
-    );
-    const revision = current.rows[0]?.revision;
-    if (revision === undefined) {
-      throw new ApiException(
-        ErrorCodes.AccountDisabled,
-        'Account is not active.',
-        HttpStatus.FORBIDDEN,
+    return this.database.withTransaction(async (client) => {
+      const current = await client.query<{ revision: number }>(
+        `SELECT revision FROM app_database.users
+           WHERE id = $1 AND status = 'ACTIVE' AND deleted_at IS NULL FOR UPDATE`,
+        [userId],
       );
-    }
-    this.assertRevision(ifMatch, revision);
+      const revision = current.rows[0]?.revision;
+      if (revision === undefined) {
+        throw new ApiException(
+          ErrorCodes.AccountDisabled,
+          'Account is not active.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      this.assertRevision(ifMatch, revision);
 
-    if (dto.displayName !== undefined) {
-      await this.database.query(
-        `UPDATE app_database.users
-           SET display_name = $2, revision = revision + 1, updated_at = now()
-           WHERE id = $1`,
-        [userId, dto.displayName],
-      );
-    }
-    return this.readProfile(userId);
+      if (dto.displayName !== undefined) {
+        await client.query(
+          `UPDATE app_database.users
+             SET display_name = $2, revision = revision + 1, updated_at = now()
+             WHERE id = $1`,
+          [userId, dto.displayName],
+        );
+      }
+      return this.readProfile(userId, client);
+    });
   }
 
   async logout(auth: AuthUser, deviceId?: string): Promise<void> {
@@ -106,28 +110,46 @@ export class IdentityService {
   async requestAccountDeletion(
     auth: AuthUser,
     dto: RequestAccountDeletionDto,
+    key: string,
   ): Promise<AccountDeletionDto> {
     const { userId } = await this.userContext.resolve(auth);
-    const inserted = await this.database.query<AdrRow>(
-      `
-        INSERT INTO app_database.account_deletion_requests
-          (user_id, status, reason, scheduled_for)
-        VALUES ($1, 'REQUESTED', $2, now() + interval '30 days')
-        ON CONFLICT (user_id) WHERE status IN ('REQUESTED','SCHEDULED','PROCESSING')
-        DO NOTHING
-        RETURNING id, status, requested_at, scheduled_for
-      `,
-      [userId, dto.reason ?? null],
-    );
-    if (inserted.rows[0]) {
-      return this.toDeletionDto(inserted.rows[0]);
-    }
-    // An active request already exists: return it (idempotent).
-    const existing = await this.database.query<AdrRow>(
-      this.activeDeletionSql,
-      [userId],
-    );
-    return this.toDeletionDto(existing.rows[0]);
+    return this.database.withTransaction(async (client) => {
+      const claim = await this.idempotency.claimCreate(client, {
+        actorType: 'USER', actorId: userId, route: '/api/v1/me/account-deletion',
+        key, payload: dto,
+      });
+      if (claim.kind === 'replay') {
+        // Re-read the original request, even if it has since been cancelled.
+        const result = await client.query<AdrRow>(
+          `SELECT id, status, requested_at, scheduled_for
+           FROM app_database.account_deletion_requests
+           WHERE id = $1 AND user_id = $2`,
+          [claim.resourceId, userId],
+        );
+        const original = result.rows[0];
+        if (!original) {
+          throw new ApiException(ErrorCodes.Conflict, 'Original deletion request unavailable.', HttpStatus.CONFLICT);
+        }
+        return this.toDeletionDto(original);
+      }
+      const inserted = await client.query<AdrRow>(
+        `INSERT INTO app_database.account_deletion_requests
+           (user_id, status, reason, scheduled_for)
+         VALUES ($1, 'REQUESTED', $2, now() + interval '30 days')
+         ON CONFLICT (user_id) WHERE status IN ('REQUESTED','SCHEDULED','PROCESSING')
+         DO NOTHING
+         RETURNING id, status, requested_at, scheduled_for`,
+        [userId, dto.reason ?? null],
+      );
+      const row = inserted.rows[0] ?? (await client.query<AdrRow>(
+        this.activeDeletionSql + ' FOR UPDATE', [userId],
+      )).rows[0];
+      if (!row) {
+        throw new ApiException(ErrorCodes.Conflict, 'Deletion request changed. Refresh its status.', HttpStatus.CONFLICT);
+      }
+      await this.idempotency.completeCreate(client, claim.recordId, row.id);
+      return this.toDeletionDto(row);
+    });
   }
 
   async getAccountDeletion(auth: AuthUser): Promise<AccountDeletionStatusDto> {
@@ -147,8 +169,8 @@ export class IdentityService {
     `;
   }
 
-  private async readProfile(userId: string): Promise<MeResponseDto> {
-    const result = await this.database.query<UserProfileRow>(
+  private async readProfile(userId: string, client: PoolClient): Promise<MeResponseDto> {
+    const result = await client.query<UserProfileRow>(
       `
         SELECT id, display_name, email, avatar_url, status,
                onboarding_completed_at, preferences_configured_at

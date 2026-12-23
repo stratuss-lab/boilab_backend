@@ -12,9 +12,12 @@ Identity & profile surface (API spec v1.2 "Identity & Profile").
 
 ## Behavior
 
-- Account-deletion insert uses the partial-unique `(user_id) WHERE status IN
-  (REQUESTED,SCHEDULED,PROCESSING)` index: a second request while one is active
-  returns the existing one (idempotent). Finalization/anonymization (and the
-  ≥1 ACTIVE SUPER_ADMIN invariant) is handled by the deletion worker, not here.
+- Profile updates lock the active user row while checking the optional revision and writing the response.
+- A deletion request starts a 30-day grace period. Different keys share an existing active request.
+  The same user and key with an identical payload return the original request's current status for 24 hours,
+  including CANCELLED. A changed payload returns 409. Only the request ID goes in the replay response store.
+  After expiry the key can start another request. GET returns only active requests.
+- These endpoints do not delete accounts. Finalization, anonymization and protection of the last active
+  super administrator require a separate workflow.
 - `logout-all`, `/me/sessions` and data-export remain P1/Later.
 - Device registration (`/devices`) is P1 (ships with push) and is not yet wired.
