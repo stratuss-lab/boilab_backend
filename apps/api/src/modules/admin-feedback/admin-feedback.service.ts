@@ -6,6 +6,7 @@ import { StaffContextService } from '@app/auth/staff-context.service';
 import { AuditService } from '@app/audit/audit.service';
 import { ApiException } from '@app/common/exceptions/api.exception';
 import { DatabaseService } from '@app/database/database.service';
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { ListFeedbackQueryDto } from './dto/list-feedback-query.dto';
 import type {
   AcceptFeedbackDto,
@@ -44,6 +45,7 @@ interface DetailRow extends SummaryRow {
 const PG_FOREIGN_KEY_VIOLATION = '23503';
 
 interface TransitionConfig {
+  operation: 'accept' | 'reject' | 'resolve';
   target: string;
   allowedFrom: readonly string[];
   action: string;
@@ -59,6 +61,7 @@ export class AdminFeedbackService {
     private readonly database: DatabaseService,
     private readonly audit: AuditService,
     private readonly staffContext: StaffContextService,
+    private readonly idempotency: IdempotencyService,
   ) {}
 
   async list(query: ListFeedbackQueryDto): Promise<FeedbackListResponseDto> {
@@ -111,20 +114,18 @@ export class AdminFeedbackService {
   }
 
   async get(feedbackId: string): Promise<FeedbackDetailDto> {
-    const detail = await this.fetchDetail(feedbackId);
-    if (!detail) {
-      throw this.notFound();
-    }
-    return detail;
+    return this.fetchDetail(feedbackId);
   }
 
   accept(
     auth: AuthUser,
     id: string,
     dto: AcceptFeedbackDto,
+    key: string,
     requestId?: string,
   ): Promise<FeedbackDetailDto> {
-    return this.transition(auth, id, requestId, {
+    return this.transition(auth, id, key, dto, requestId, {
+      operation: 'accept',
       target: 'ACCEPTED',
       allowedFrom: ['SUBMITTED', 'UNDER_REVIEW'],
       action: 'FEEDBACK_ACCEPTED',
@@ -139,9 +140,11 @@ export class AdminFeedbackService {
     auth: AuthUser,
     id: string,
     dto: RejectFeedbackDto,
+    key: string,
     requestId?: string,
   ): Promise<FeedbackDetailDto> {
-    return this.transition(auth, id, requestId, {
+    return this.transition(auth, id, key, dto, requestId, {
+      operation: 'reject',
       target: 'REJECTED',
       allowedFrom: ['SUBMITTED', 'UNDER_REVIEW'],
       action: 'FEEDBACK_REJECTED',
@@ -156,9 +159,11 @@ export class AdminFeedbackService {
     auth: AuthUser,
     id: string,
     dto: ResolveFeedbackDto,
+    key: string,
     requestId?: string,
   ): Promise<FeedbackDetailDto> {
-    return this.transition(auth, id, requestId, {
+    return this.transition(auth, id, key, dto, requestId, {
+      operation: 'resolve',
       target: 'RESOLVED',
       allowedFrom: ['ACCEPTED', 'FIXED'],
       action: 'FEEDBACK_RESOLVED',
@@ -172,82 +177,124 @@ export class AdminFeedbackService {
   private async transition(
     auth: AuthUser,
     id: string,
+    key: string,
+    body: AcceptFeedbackDto | RejectFeedbackDto | ResolveFeedbackDto,
     requestId: string | undefined,
     config: TransitionConfig,
   ): Promise<FeedbackDetailDto> {
     const staff = await this.staffContext.resolve(auth);
 
     try {
-      await this.database.withTransaction(async (client) => {
-        const current = await client.query<{ status: string }>(
-          `SELECT status FROM app_database.feedback WHERE id = $1 FOR UPDATE`,
-          [id],
-        );
-        const row = current.rows[0];
-        if (!row) {
-          throw this.notFound();
-        }
-        if (row.status === config.target) {
-          return; // idempotent: already in target state
-        }
-        if (!config.allowedFrom.includes(row.status)) {
-          throw new ApiException(
-            ErrorCodes.Conflict,
-            `Cannot move feedback from ${row.status} to ${config.target}.`,
-            HttpStatus.CONFLICT,
-          );
+      return await this.database.withTransaction(async (client) => {
+        const feedbackId = id.toLowerCase();
+        const claim = await this.idempotency.claimPost(client, {
+          actorType: 'STAFF',
+          actorId: staff.staffProfileId,
+          route: `/api/v1/admin/feedback/:feedbackId/${config.operation}`,
+          key,
+          payload: { feedbackId, body },
+        }, 200);
+
+        if (claim.kind === 'replay') {
+          if (claim.body.resourceId !== feedbackId) {
+            throw new Error('Invalid stored feedback moderation result.');
+          }
+          // The admin UI caches this response. Never replay a superseded status.
+          return this.fetchDetail(feedbackId, client);
         }
 
-        if (config.setResolved) {
-          await client.query(
-            `
-              UPDATE app_database.feedback
-              SET status = $2,
-                  resolution_note = COALESCE($3, resolution_note),
-                  fixed_in_version_id = COALESCE($4, fixed_in_version_id),
-                  resolved_at = now(),
-                  revision = revision + 1,
-                  updated_at = now()
-              WHERE id = $1
-            `,
-            [id, config.target, config.note, config.fixedInVersionId],
-          );
-        } else {
-          await client.query(
-            `
-              UPDATE app_database.feedback
-              SET status = $2, revision = revision + 1, updated_at = now()
-              WHERE id = $1
-            `,
-            [id, config.target],
-          );
-        }
-
-        await this.recordHistory(client, id, row.status, config, staff.staffProfileId);
-
-        await this.audit.record(
-          {
-            actorType: 'STAFF',
-            actorStaffProfileId: staff.staffProfileId,
-            action: config.action,
-            resourceType: 'feedback',
-            resourceId: id,
-            requestId,
-            beforeData: { status: row.status },
-            afterData: { status: config.target },
-          },
-          client,
-        );
+        await this.applyTransition(client, feedbackId, staff.staffProfileId, requestId, config);
+        const detail = await this.fetchDetail(feedbackId, client);
+        await this.idempotency.completePost(client, claim.recordId, 200, {
+          resourceId: feedbackId,
+        });
+        return detail;
       });
     } catch (error) {
       throw this.mapWriteError(error);
     }
+  }
 
-    const detail = await this.fetchDetail(id);
-    if (!detail) {
+  private async applyTransition(
+    client: PoolClient,
+    id: string,
+    staffProfileId: string,
+    requestId: string | undefined,
+    config: TransitionConfig,
+  ): Promise<void> {
+    const current = await client.query<{ status: string; book_id: string }>(
+      `SELECT status, book_id FROM app_database.feedback WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const row = current.rows[0];
+    if (!row) {
       throw this.notFound();
     }
-    return detail;
+    if (row.status === config.target) {
+      return; // idempotent: already in target state
+    }
+    if (!config.allowedFrom.includes(row.status)) {
+      throw new ApiException(
+        ErrorCodes.Conflict,
+        `Cannot move feedback from ${row.status} to ${config.target}.`,
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    if (config.setResolved) {
+      if (config.fixedInVersionId) {
+        const version = await client.query<{ id: string }>(
+          `SELECT id FROM app_database.book_versions
+           WHERE id = $1 AND book_id = $2 FOR SHARE`,
+          [config.fixedInVersionId, row.book_id],
+        );
+        if (!version.rows[0]) {
+          throw new ApiException(
+            ErrorCodes.ValidationFailed,
+            'The correction version must belong to this feedback book.',
+            HttpStatus.UNPROCESSABLE_ENTITY,
+          );
+        }
+      }
+      await client.query(
+        `
+          UPDATE app_database.feedback
+          SET status = $2,
+              resolution_note = COALESCE($3, resolution_note),
+              fixed_in_version_id = COALESCE($4, fixed_in_version_id),
+              resolved_at = now(),
+              revision = revision + 1,
+              updated_at = now()
+          WHERE id = $1
+        `,
+        [id, config.target, config.note, config.fixedInVersionId],
+      );
+    } else {
+      await client.query(
+        `
+          UPDATE app_database.feedback
+          SET status = $2, revision = revision + 1, updated_at = now()
+          WHERE id = $1
+        `,
+        [id, config.target],
+      );
+    }
+
+    await this.recordHistory(client, id, row.status, config, staffProfileId);
+
+    await this.audit.record(
+      {
+        actorType: 'STAFF',
+        actorStaffProfileId: staffProfileId,
+        action: config.action,
+        resourceType: 'feedback',
+        resourceId: id,
+        requestId,
+        beforeData: { status: row.status },
+        afterData: { status: config.target },
+      },
+      client,
+    );
   }
 
   private async recordHistory(
@@ -278,9 +325,9 @@ export class AdminFeedbackService {
 
   private async fetchDetail(
     feedbackId: string,
-  ): Promise<FeedbackDetailDto | null> {
-    const result = await this.database.query<DetailRow>(
-      `
+    client?: PoolClient,
+  ): Promise<FeedbackDetailDto> {
+    const sql = `
         SELECT f.id, f.status, f.book_id, f.book_version_id, f.category_id,
                f.user_id, f.selected_text, f.comment, f.submitted_at, f.revision,
                f.locator, f.suggested_correction, f.resolution_note,
@@ -294,11 +341,13 @@ export class AdminFeedbackService {
                 WHERE h.feedback_id = f.id) AS history
         FROM app_database.feedback f
         WHERE f.id = $1
-      `,
-      [feedbackId],
-    );
+      `;
+    const result = client
+      ? await client.query<DetailRow>(sql, [feedbackId])
+      : await this.database.query<DetailRow>(sql, [feedbackId]);
     const row = result.rows[0];
-    return row ? this.toDetail(row) : null;
+    if (!row) throw this.notFound();
+    return this.toDetail(row);
   }
 
   private toSummary(row: SummaryRow): FeedbackSummaryDto {
