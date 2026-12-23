@@ -101,6 +101,10 @@ describe('Admin Uploads (e2e)', () => {
         // Disable the SUPER_ADMIN guard/FK triggers for teardown only.
         await client.query('SET LOCAL session_replication_role = replica');
         await client.query(
+          `DELETE FROM app_database.idempotency_records WHERE actor_type = 'STAFF' AND actor_id = $1`,
+          [staffProfileId],
+        );
+        await client.query(
           'DELETE FROM app_database.audit_logs WHERE actor_staff_profile_id = $1',
           [staffProfileId],
         );
@@ -169,13 +173,24 @@ describe('Admin Uploads (e2e)', () => {
     expect(body.data.status).toBe('UPLOADING');
   });
 
-  it('completes the upload and queues a validation job', async () => {
-    const response = await request(httpServer)
-      .post(`/api/v1/admin/uploads/${uploadId}/complete`)
+  const completeKey = randomUUID();
+
+  function complete(id: string, etag: string, key: string = completeKey) {
+    return request(httpServer)
+      .post(`/api/v1/admin/uploads/${id}/complete`)
       .set('Authorization', BEARER)
-      .set('Idempotency-Key', randomUUID())
-      .send({ etag: 'abc' })
-      .expect(202);
+      .set('Idempotency-Key', key)
+      .send({ etag });
+  }
+
+  it('returns the same job for five concurrent completions and audits once', async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => complete(uploadId, 'abc').expect(202)),
+    );
+    const response = responses[0];
+    for (const retry of responses.slice(1)) {
+      expect((retry.body as Envelope<unknown>).data).toEqual((response.body as Envelope<unknown>).data);
+    }
 
     const body = response.body as Envelope<{
       jobId: string;
@@ -192,6 +207,33 @@ describe('Admin Uploads (e2e)', () => {
       job_type: 'ASSET_VALIDATION',
       status: 'QUEUED',
     });
+  });
+
+  it('rejects changed upload, ETag and fresh completion without creating another job', async () => {
+    await complete(randomUUID(), 'abc').expect(409);
+    await complete(uploadId, 'different').expect(409);
+    await complete(uploadId, 'abc', randomUUID()).expect(409);
+    const replay = await complete(uploadId, 'abc').expect(202);
+    const jobId = (replay.body as Envelope<{ jobId: string }>).data.jobId;
+    const jobs = await db.query(
+      `SELECT id FROM app_database.processing_jobs
+       WHERE resource_type = 'upload' AND resource_id = $1 AND job_type = 'ASSET_VALIDATION'`,
+      [uploadId],
+    );
+    expect(jobs.rows).toEqual([{ id: jobId }]);
+    const audits = await db.query(
+      `SELECT id FROM app_database.audit_logs WHERE resource_id = $1 AND action = 'UPLOAD_COMPLETED'`,
+      [uploadId],
+    );
+    expect(audits.rows).toHaveLength(1);
+    const record = await db.query(
+      `SELECT response_status, response_body FROM app_database.idempotency_records
+       WHERE actor_type = 'STAFF' AND actor_id = $1 AND idempotency_key = $2`,
+      [staffProfileId, completeKey],
+    );
+    expect(record.rows).toEqual([{
+      response_status: 202, response_body: { uploadId, jobId, status: 'PROCESSING' },
+    }]);
   });
 
   it('rejects aborting an already-processing upload (409)', async () => {

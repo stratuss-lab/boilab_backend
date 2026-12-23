@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Param,
   ParseUUIDPipe,
@@ -14,6 +15,8 @@ import {
   ApiNoContentResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiConflictResponse,
+  ApiHeader,
   ApiTags,
 } from '@nestjs/swagger';
 import type { AuthUser } from '@app/auth/auth-user';
@@ -69,17 +72,21 @@ export class AdminUploadsController {
   @ApiOperation({
     summary: 'Complete an upload and queue asset validation',
   })
+  @ApiHeader({ name: 'Idempotency-Key', required: true, description: '8-128 characters. Reuse for retries within 24 hours.' })
+  @ApiConflictResponse({ description: 'Idempotency key conflict or business conflict' })
   @ApiAcceptedResponse({ type: CompleteUploadResponseDto })
   complete(
     @CurrentUser() auth: AuthUser,
     @Req() request: RequestWithId,
     @Param('uploadId', ParseUUIDPipe) uploadId: string,
+    @Headers('idempotency-key') key: string,
     @Body() dto: CompleteUploadDto,
   ) {
     return this.service.completeUpload(
       auth,
       uploadId,
       dto,
+      key,
       request.requestId,
     );
   }

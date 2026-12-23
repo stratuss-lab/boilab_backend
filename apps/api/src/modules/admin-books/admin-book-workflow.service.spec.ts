@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { PoolClient } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
@@ -47,6 +48,12 @@ function makeHarness(options: Options = {}) {
 
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
       if (/SELECT status, current_version_id/.test(sql)) {
         return Promise.resolve({
           rows: options.bookMissing
@@ -99,6 +106,7 @@ function makeHarness(options: Options = {}) {
     audit,
     staffContext,
     outbox,
+    new IdempotencyService(),
   );
   return { service, enqueue };
 }
@@ -110,7 +118,7 @@ describe('AdminBookWorkflowService', () => {
       currentVersionId: 'v1',
       versionValidationState: 'PASS',
     });
-    const result = await service.publish(AUTH, 'b1', {}, 'req');
+    const result = await service.publish(AUTH, 'b1', {}, 'test-key', 'req');
     expect(result).toMatchObject({
       status: 'PUBLISHED',
       currentVersionId: 'v1',
@@ -122,14 +130,14 @@ describe('AdminBookWorkflowService', () => {
   it('409s publishing an archived book', async () => {
     const { service } = makeHarness({ bookStatus: 'ARCHIVED' });
     await expect(
-      service.publish(AUTH, 'b1', {}, 'req'),
+      service.publish(AUTH, 'b1', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
   it('409s publishing an already-published book', async () => {
     const { service } = makeHarness({ bookStatus: 'PUBLISHED' });
     await expect(
-      service.publish(AUTH, 'b1', {}, 'req'),
+      service.publish(AUTH, 'b1', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
@@ -139,7 +147,7 @@ describe('AdminBookWorkflowService', () => {
       versionValidationState: 'PENDING',
     });
     await expect(
-      service.publish(AUTH, 'b1', {}, 'req'),
+      service.publish(AUTH, 'b1', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
   });
 
@@ -149,14 +157,14 @@ describe('AdminBookWorkflowService', () => {
       currentVersionId: null,
     });
     await expect(
-      service.publish(AUTH, 'b1', {}, 'req'),
+      service.publish(AUTH, 'b1', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.ValidationFailed });
   });
 
   it('404s when the book is missing', async () => {
     const { service } = makeHarness({ bookMissing: true });
     await expect(
-      service.publish(AUTH, 'missing', {}, 'req'),
+      service.publish(AUTH, 'missing', {}, 'test-key', 'req'),
     ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
   });
 

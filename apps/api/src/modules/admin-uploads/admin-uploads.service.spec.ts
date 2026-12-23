@@ -1,3 +1,4 @@
+import { IdempotencyService } from '@app/idempotency/idempotency.service';
 import type { PoolClient } from 'pg';
 import { ErrorCodes } from '@app/api-contract/error-codes';
 import type { AuthUser } from '@app/auth/auth-user';
@@ -55,6 +56,12 @@ function makeHarness(options: { lockStatus?: string | null } = {}) {
   const clientCalls: Array<{ sql: string; values: unknown[] }> = [];
   const clientQuery = jest.fn<ReturnType<QueryFn>, Parameters<QueryFn>>(
     (sql: string, values: unknown[] = []) => {
+      if (sql.includes('INSERT INTO app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [{ id: 'claim-id' }], rowCount: 1 });
+      }
+      if (sql.includes('UPDATE app_database.idempotency_records')) {
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
       clientCalls.push({ sql, values });
       if (/SELECT\s+status\s+FROM app_database\.uploads/.test(sql)) {
         const status = options.lockStatus ?? null;
@@ -92,6 +99,7 @@ function makeHarness(options: { lockStatus?: string | null } = {}) {
     storage,
     audit,
     staffContext,
+    new IdempotencyService(),
   );
 
   return {
@@ -208,6 +216,7 @@ describe('AdminUploadsService', () => {
         AUTH,
         'up1',
         { etag: 'abc' },
+        'test-key',
         'req-1',
       );
 
@@ -233,14 +242,14 @@ describe('AdminUploadsService', () => {
     it('conflicts when the upload is already processing', async () => {
       const { service } = makeHarness({ lockStatus: 'PROCESSING' });
       await expect(
-        service.completeUpload(AUTH, 'up1', {}, 'req-1'),
+        service.completeUpload(AUTH, 'up1', {}, 'test-key', 'req-1'),
       ).rejects.toMatchObject({ code: ErrorCodes.Conflict });
     });
 
     it('throws 404 when the upload is missing', async () => {
       const { service } = makeHarness({ lockStatus: null });
       await expect(
-        service.completeUpload(AUTH, 'up1', {}, 'req-1'),
+        service.completeUpload(AUTH, 'up1', {}, 'test-key', 'req-1'),
       ).rejects.toMatchObject({ code: ErrorCodes.NotFound });
     });
   });
